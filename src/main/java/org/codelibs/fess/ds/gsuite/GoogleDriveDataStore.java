@@ -1287,8 +1287,6 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final CrawlerStatsHelper crawlerStatsHelper, final Throwable t) {
 
         if (t instanceof CrawlingAccessException) {
-            logger.warn("Crawling Access Exception at : {}", dataMap, t);
-
             Throwable target = t;
             if (target instanceof MultipleCrawlingAccessException ex) {
                 final Throwable[] causes = ex.getCauses();
@@ -1310,6 +1308,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 url = StringUtil.EMPTY;
             }
 
+            logger.warn("Crawling Access Exception at : {}", url, t);
             final FailureUrlService failureUrlService = ComponentUtil.getComponent(FailureUrlService.class);
             failureUrlService.store(dataConfig, errorName, url, target);
             crawlerStatsHelper.record(statsKey, StatsAction.ACCESS_EXCEPTION);
@@ -1319,7 +1318,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 url = StringUtil.EMPTY;
             }
 
-            logger.warn("Crawling Access Exception at : {}", dataMap, t);
+            logger.warn("Crawling Access Exception at : {}", url, t);
             final FailureUrlService failureUrlService = ComponentUtil.getComponent(FailureUrlService.class);
             failureUrlService.store(dataConfig, t.getClass().getCanonicalName(), url, t);
             crawlerStatsHelper.record(statsKey, StatsAction.EXCEPTION);
