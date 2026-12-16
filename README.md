@@ -133,6 +133,8 @@ impersonates through domain-wide delegation; it is required unless `crawl_target
 | `include_pattern` | (none) | Regex of URLs to index |
 | `exclude_pattern` | (none) | Regex of URLs to skip |
 
+For files other than Google native formats, a download or extraction failure is recorded as a failure URL only if both `ignore_error` and `crawler.ignore.content.exception` in Fess's `fess_config.properties` (default `true`) are `false`; otherwise the file is indexed with empty content and a warning is logged.
+
 #### Incremental crawling
 
 | Parameter | Default | Description |
