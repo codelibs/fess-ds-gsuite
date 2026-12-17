@@ -7,14 +7,18 @@ G Suite Data Store for Fess
 G Suite Data Store is an extension for Fess Data Store Crawling. It crawls Google Drive
 and turns each file into a document.
 
-## Download
-
-See [Maven Repository](https://repo1.maven.org/maven2/org/codelibs/fess/fess-ds-gsuite/).
-
 ## Installation
 
-1. Download fess-ds-gsuite-X.X.X.jar
-2. Copy fess-ds-gsuite-X.X.X.jar to $FESS\_HOME/app/WEB-INF/lib or /usr/share/fess/app/WEB-INF/lib
+Install it from the Fess admin UI, under System > Plugin, or place the jar
+manually:
+
+1. Download `fess-ds-gsuite-X.X.X.jar` from the
+   [CodeLibs repository](https://maven.codelibs.org/release/org/codelibs/fess/fess-ds-gsuite/)
+   (15.7.0 and earlier are on
+   [Maven Central](https://repo1.maven.org/maven2/org/codelibs/fess/fess-ds-gsuite/)).
+2. Copy it to `$FESS_HOME/app/WEB-INF/plugin` (`/usr/share/fess/app/WEB-INF/plugin`
+   for a package install).
+3. Restart Fess.
 
 ## Breaking Changes in 15.9
 
