@@ -1,0 +1,11 @@
+title=file.name
+content=file.description + "\n" + file.contents
+mimetype=file.mimetype
+created=file.created_time
+last_modified=file.modified_time
+url=file.url
+thumbnail=file.thumbnail_link
+content_length=file.size
+filetype=file.filetype
+role=file.roles
+filename=file.name
