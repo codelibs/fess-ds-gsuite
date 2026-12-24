@@ -97,6 +97,14 @@ impersonates through domain-wide delegation; it is required unless `crawl_target
 | `default_permissions` | (none) | Roles used when a file resolves to an empty ACL, comma separated |
 | `domain_permission_format` | `{group}{domain}` | Role format applied to a `type=domain` permission |
 
+The roles resolved from the Drive ACL reach a document only through the script below, which also
+replaces the crawl config's **Permissions** field with them. Without it, only that field applies,
+and the crawl logs a WARN.
+
+```
+role=file.roles
+```
+
 #### Performance
 
 | Parameter | Default | Description |
