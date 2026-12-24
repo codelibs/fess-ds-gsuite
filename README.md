@@ -150,6 +150,13 @@ documents would otherwise sweep away every document it did not touch. The plugin
 `start_page_tokens` and `crawl_signature` back into the parameter field to carry the
 change feed position between runs; leave both to the plugin.
 
+The documents of an incremental configuration have no expiration date, because unchanged files are not
+written again, so "Delete old documents" does not remove them. To drop the documents of files that vanished
+without the change feed reporting it, run the configuration once with `incremental=false`. Whenever you set
+`incremental` back to `true`, also delete the `crawl_signature` line: the next run then walks everything again
+instead of leaving the documents of the full crawls to expire. After an upgrade
+from 15.10 or earlier, the first incremental run walks everything once.
+
 ### Scripts
 
 ```

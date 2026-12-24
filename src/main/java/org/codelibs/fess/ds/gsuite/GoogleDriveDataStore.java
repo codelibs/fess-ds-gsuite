@@ -151,6 +151,12 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      */
     protected static final String DELETE_OLD_DOCS = "delete_old_docs";
 
+    /**
+     * Part of the crawl signature. It changes when the indexed documents have to be written again, which
+     * discards the stored start page tokens and makes the next run walk everything once.
+     */
+    protected static final String INDEX_FORMAT = "index_format=2";
+
     /** Parameter key for the crawl target. */
     protected static final String CRAWL_TARGET = "crawl_target";
     /** Parameter key for the administrator account to impersonate. */
@@ -381,9 +387,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * </p>
      * <p>
      * An explicit {@code delete_old_docs=true} is overridden rather than honoured: combined with
-     * {@code incremental=true} it is not a preference but a data loss, and the supported way to drop
-     * documents that vanished from Drive is a separate {@code incremental=false} configuration whose
-     * full crawl sweeps them. The override is logged so it is visible in the crawler log.
+     * {@code incremental=true} it is not a preference but a data loss. Documents of files that vanished
+     * from Drive without the change feed reporting it are dropped by running the same configuration once
+     * with {@code incremental=false}. The override is logged so it is visible in the crawler log.
      * </p>
      *
      * @param config The data configuration, possibly null.
@@ -396,8 +402,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         final String configured = initParamMap.getAsString(DELETE_OLD_DOCS);
         if (StringUtil.isNotBlank(configured) && !Constants.FALSE.equalsIgnoreCase(configured)) {
             logger.warn("'{}={}' is ignored because '{}' is enabled: an incremental run only sees changed documents, so the stale "
-                    + "document sweep would delete every document it did not touch. Schedule a separate '{}=false' configuration to "
-                    + "drop the documents that vanished from Drive.", DELETE_OLD_DOCS, configured, INCREMENTAL, INCREMENTAL);
+                    + "document sweep would delete every document it did not touch. To drop the documents that vanished from "
+                    + "Drive, run this configuration once with '{}=false'.", DELETE_OLD_DOCS, configured, INCREMENTAL, INCREMENTAL);
         }
         initParamMap.put(DELETE_OLD_DOCS, Constants.FALSE);
     }
@@ -416,6 +422,11 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         configMap.put(PERMISSION_RESOLVERS, new ConcurrentHashMap<GSuiteClient, DrivePermissionResolver>());
         if (logger.isDebugEnabled()) {
             logger.debug("configMap: {}", configMap);
+        }
+
+        // unchanged files are never written again, so no document of an incremental run may expire
+        if (isIncrementalConfig(dataConfig)) {
+            defaultDataMap.remove(ComponentUtil.getFessConfig().getIndexFieldExpires());
         }
 
         try (final GSuiteClient client = createClient(paramMap)) {
@@ -717,7 +728,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 USER_QUERY + "=" + paramMap.getAsString(USER_QUERY, StringUtil.EMPTY), //
                 "query=" + paramMap.getAsString("query", StringUtil.EMPTY), //
                 "corpora=" + paramMap.getAsString("corpora", GSuiteClient.ALL_DRIVES), //
-                "spaces=" + paramMap.getAsString("spaces", StringUtil.EMPTY));
+                "spaces=" + paramMap.getAsString("spaces", StringUtil.EMPTY), //
+                INDEX_FORMAT);
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(source.getBytes(StandardCharsets.UTF_8)));
         } catch (final NoSuchAlgorithmException e) {
