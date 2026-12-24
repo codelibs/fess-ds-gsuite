@@ -415,6 +415,12 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     protected void storeData(final DataConfig dataConfig, final IndexUpdateCallback callback, final DataStoreParams paramMap,
             final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap) {
 
+        final String roleField = ComponentUtil.getFessConfig().getIndexFieldRole();
+        if (!scriptMap.containsKey(roleField)) {
+            logger.warn("The scripts of this crawl config have no '{}' entry, so the permissions resolved from Drive are never applied "
+                    + "to documents. Add {}=file.roles to the scripts.", roleField, roleField);
+        }
+
         final Map<String, Object> configMap = new HashMap<>();
         configMap.put(CRAWL_TARGET, getCrawlTarget(paramMap));
         configMap.put(MAX_SIZE, getMaxSize(paramMap));
