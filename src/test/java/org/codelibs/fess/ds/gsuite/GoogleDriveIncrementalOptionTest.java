@@ -15,6 +15,12 @@
  */
 package org.codelibs.fess.ds.gsuite;
 
+import java.util.Date;
+import java.util.HashMap;
+import java.util.Map;
+import org.codelibs.fess.util.ComponentUtil;
+import org.codelibs.fess.ds.callback.IndexUpdateCallback;
+import org.codelibs.fess.crawler.filter.UrlFilter;
 import org.codelibs.fess.entity.DataStoreParams;
 import org.codelibs.fess.opensearch.config.exentity.DataConfig;
 import org.junit.jupiter.api.Test;
@@ -121,5 +127,51 @@ public class GoogleDriveIncrementalOptionTest extends UnitDsTestCase {
         assertTrue(dataStore.isIncrementalConfig(newDataConfig("incremental=TRUE")));
         assertFalse(dataStore.isIncrementalConfig(newDataConfig("incremental=yes")));
         assertFalse(dataStore.isIncrementalConfig(newDataConfig("")));
+    }
+
+    /**
+     * An incremental run does not write unchanged files again, so their documents must not expire.
+     */
+    @Test
+    public void test_storeData_incrementalDocumentsHaveNoExpiration() {
+        final String expires = ComponentUtil.getFessConfig().getIndexFieldExpires();
+        assertFalse(storedDefaults("incremental=true").containsKey(expires));
+    }
+
+    /**
+     * A full crawl writes every file on each run, so the usual expiration stays.
+     */
+    @Test
+    public void test_storeData_fullCrawlDocumentsKeepTheExpiration() {
+        final String expires = ComponentUtil.getFessConfig().getIndexFieldExpires();
+        assertTrue(storedDefaults("incremental=false").containsKey(expires));
+    }
+
+    private Map<String, Object> storedDefaults(final String handlerParameter) {
+        final Map<String, Object> stored = new HashMap<>();
+        final GoogleDriveDataStore dataStore = new GoogleDriveDataStore() {
+            @Override
+            protected UrlFilter getUrlFilter(final DataStoreParams paramMap) {
+                return null;
+            }
+
+            @Override
+            protected GSuiteClient createClient(final DataStoreParams paramMap) {
+                return null;
+            }
+
+            @Override
+            protected void storeFiles(final DataConfig dataConfig, final IndexUpdateCallback callback, final Map<String, Object> configMap,
+                    final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
+                    final GSuiteClient client) {
+                stored.putAll(defaultDataMap);
+            }
+        };
+        final Map<String, Object> defaultDataMap = new HashMap<>();
+        defaultDataMap.put(ComponentUtil.getFessConfig().getIndexFieldExpires(), new Date());
+        final DataStoreParams params = new DataStoreParams();
+        params.put("crawl_target", "legacy");
+        dataStore.storeData(newDataConfig(handlerParameter), null, params, new HashMap<>(), defaultDataMap);
+        return stored;
     }
 }

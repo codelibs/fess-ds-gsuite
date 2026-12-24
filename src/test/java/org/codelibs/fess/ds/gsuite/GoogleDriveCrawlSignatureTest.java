@@ -253,10 +253,77 @@ public class GoogleDriveCrawlSignatureTest extends UnitDsTestCase {
         final GoogleDriveDataStore dataStore = new GoogleDriveDataStore();
         final DataStoreParams paramMap = newParams();
         final String signature = dataStore.buildCrawlSignature(paramMap);
-        final DriveCrawlState state =
-                new SilentState(newDataConfig("start_page_tokens={\"drive:d1\":\"111\"}\ncrawl_signature=" + signature));
+        final DriveCrawlState state = new SilentState(newDataConfig("start_page_tokens={\"drive:d1\":\"111\"}\ncrawl_signature=" + signature
+                + "\nlast_full_walk=" + System.currentTimeMillis()));
         dataStore.applyCrawlSignature(state, paramMap);
         assertEquals("111", state.getToken("drive:d1"));
+    }
+
+    /**
+     * 15.10 did not record the time of the full walk, and its documents still expire.
+     */
+    @Test
+    public void test_applyCrawlSignature_walksInFullWhenNoFullWalkIsRecorded() {
+        final GoogleDriveDataStore dataStore = new GoogleDriveDataStore();
+        final DriveCrawlState state = stateWalkedAt(dataStore, newParams(), null);
+        dataStore.applyCrawlSignature(state, newParams());
+        assertNull(state.getToken("drive:d1"));
+    }
+
+    /**
+     * Permissions inherited from a drive or a folder are only read again by a full walk.
+     */
+    @Test
+    public void test_applyCrawlSignature_walksInFullWhenTheLastWalkIsOld() {
+        final GoogleDriveDataStore dataStore = new GoogleDriveDataStore();
+        final long old = System.currentTimeMillis() - 24L * 60 * 60 * 1000;
+        final DriveCrawlState state = stateWalkedAt(dataStore, newParams(), old);
+        dataStore.applyCrawlSignature(state, newParams());
+        assertNull(state.getToken("drive:d1"));
+        assertTrue("the time of this walk is recorded", state.getLastFullWalk() > old);
+    }
+
+    /**
+     * A resumed run does not move the time of the last full walk.
+     */
+    @Test
+    public void test_applyCrawlSignature_resumesAfterARecentWalk() {
+        final GoogleDriveDataStore dataStore = new GoogleDriveDataStore();
+        final long recent = System.currentTimeMillis() - 60L * 60 * 1000;
+        final DriveCrawlState state = stateWalkedAt(dataStore, newParams(), recent);
+        dataStore.applyCrawlSignature(state, newParams());
+        assertEquals("111", state.getToken("drive:d1"));
+        assertEquals(Long.valueOf(recent), state.getLastFullWalk());
+    }
+
+    /**
+     * An interval of 0 turns the periodic walk off.
+     */
+    @Test
+    public void test_applyCrawlSignature_intervalZeroKeepsTheTokens() {
+        final GoogleDriveDataStore dataStore = new GoogleDriveDataStore();
+        final DataStoreParams paramMap = paramsWith("full_walk_interval_hours", "0");
+        final DriveCrawlState state = stateWalkedAt(dataStore, paramMap, 0L);
+        dataStore.applyCrawlSignature(state, paramMap);
+        assertEquals("111", state.getToken("drive:d1"));
+    }
+
+    /**
+     * The time of the walk is written back with the tokens.
+     */
+    @Test
+    public void test_fullWalkTimeIsPersisted() {
+        final DataConfig dataConfig = newDataConfig("incremental=true");
+        final DriveCrawlState state = new SilentState(dataConfig);
+        new GoogleDriveDataStore().applyCrawlSignature(state, newParams());
+        state.save();
+        assertTrue(dataConfig.getHandlerParameter(),
+                dataConfig.getHandlerParameter().contains("\nlast_full_walk=" + state.getLastFullWalk()));
+    }
+
+    private DriveCrawlState stateWalkedAt(final GoogleDriveDataStore dataStore, final DataStoreParams paramMap, final Long walkedAt) {
+        return new SilentState(newDataConfig("start_page_tokens={\"drive:d1\":\"111\"}\ncrawl_signature="
+                + dataStore.buildCrawlSignature(paramMap) + (walkedAt == null ? "" : "\nlast_full_walk=" + walkedAt)));
     }
 
     /**
@@ -345,9 +412,8 @@ public class GoogleDriveCrawlSignatureTest extends UnitDsTestCase {
         final String signature = new GoogleDriveDataStore().buildCrawlSignature(paramMap);
         final ScopeRecordingClient client = new ScopeRecordingClient(paramMap);
         try {
-            runStoreFiles(
-                    newDataConfig("incremental=true\nstart_page_tokens={\"drive:drive1\":\"OLDTOKEN\"}\ncrawl_signature=" + signature),
-                    paramMap, client);
+            runStoreFiles(newDataConfig("incremental=true\nstart_page_tokens={\"drive:drive1\":\"OLDTOKEN\"}\ncrawl_signature=" + signature
+                    + "\nlast_full_walk=" + System.currentTimeMillis()), paramMap, client);
             assertEquals("the change feed must be resumed", List.of("OLDTOKEN"), client.resumedTokens);
             assertTrue("no full listing is needed", client.fullyListedDrives.isEmpty());
         } finally {

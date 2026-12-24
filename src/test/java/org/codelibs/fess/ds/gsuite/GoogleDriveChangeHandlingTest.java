@@ -196,7 +196,8 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
      * @return The handler parameter line, without a trailing newline.
      */
     protected static String currentSignatureLine() {
-        return DriveCrawlState.CRAWL_SIGNATURE + "=" + new GoogleDriveDataStore().buildCrawlSignature(GSuiteClientApiTest.newParams());
+        return DriveCrawlState.CRAWL_SIGNATURE + "=" + new GoogleDriveDataStore().buildCrawlSignature(GSuiteClientApiTest.newParams())
+                + "\n" + DriveCrawlState.LAST_FULL_WALK + "=" + System.currentTimeMillis();
     }
 
     /**

@@ -151,6 +151,15 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      */
     protected static final String DELETE_OLD_DOCS = "delete_old_docs";
 
+    /**
+     * Parameter key for how often an incremental crawl walks everything again, in hours. A value of 0 or
+     * less turns the periodic walk off.
+     */
+    protected static final String FULL_WALK_INTERVAL_HOURS = "full_walk_interval_hours";
+
+    /** Below a day, so that a daily schedule walks everything on every run despite its jitter. */
+    protected static final long DEFAULT_FULL_WALK_INTERVAL_HOURS = 23L;
+
     /** Parameter key for the crawl target. */
     protected static final String CRAWL_TARGET = "crawl_target";
     /** Parameter key for the administrator account to impersonate. */
@@ -381,9 +390,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * </p>
      * <p>
      * An explicit {@code delete_old_docs=true} is overridden rather than honoured: combined with
-     * {@code incremental=true} it is not a preference but a data loss, and the supported way to drop
-     * documents that vanished from Drive is a separate {@code incremental=false} configuration whose
-     * full crawl sweeps them. The override is logged so it is visible in the crawler log.
+     * {@code incremental=true} it is not a preference but a data loss. Documents of files that vanished
+     * from Drive without the change feed reporting it are dropped by running the same configuration once
+     * with {@code incremental=false}. The override is logged so it is visible in the crawler log.
      * </p>
      *
      * @param config The data configuration, possibly null.
@@ -396,8 +405,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         final String configured = initParamMap.getAsString(DELETE_OLD_DOCS);
         if (StringUtil.isNotBlank(configured) && !Constants.FALSE.equalsIgnoreCase(configured)) {
             logger.warn("'{}={}' is ignored because '{}' is enabled: an incremental run only sees changed documents, so the stale "
-                    + "document sweep would delete every document it did not touch. Schedule a separate '{}=false' configuration to "
-                    + "drop the documents that vanished from Drive.", DELETE_OLD_DOCS, configured, INCREMENTAL, INCREMENTAL);
+                    + "document sweep would delete every document it did not touch. To drop the documents that vanished from "
+                    + "Drive, run this configuration once with '{}=false'.", DELETE_OLD_DOCS, configured, INCREMENTAL, INCREMENTAL);
         }
         initParamMap.put(DELETE_OLD_DOCS, Constants.FALSE);
     }
@@ -416,6 +425,11 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         configMap.put(PERMISSION_RESOLVERS, new ConcurrentHashMap<GSuiteClient, DrivePermissionResolver>());
         if (logger.isDebugEnabled()) {
             logger.debug("configMap: {}", configMap);
+        }
+
+        // unchanged files are never written again, so no document of an incremental run may expire
+        if (isIncrementalConfig(dataConfig)) {
+            defaultDataMap.remove(ComponentUtil.getFessConfig().getIndexFieldExpires());
         }
 
         try (final GSuiteClient client = createClient(paramMap)) {
@@ -754,8 +768,40 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         if (!state.isCompatible(signature)) {
             logger.info("The crawl configuration changed. Discarding the stored start page tokens and crawling every scope in full.");
             state.clearTokens();
+        } else if (isFullWalkDue(state, paramMap)) {
+            // a permission change on a shared drive or a folder reports no change for the files that
+            // inherit it, so only reading every file again brings their roles up to date
+            logger.info("Crawling every scope in full to bring the permissions of unchanged files up to date.");
+            state.clearTokens();
         }
         state.setSignature(signature);
+        if (!state.hasTokens()) {
+            // saved only when the crawl finished, like the tokens
+            state.setLastFullWalk(System.currentTimeMillis());
+        }
+    }
+
+    /**
+     * Returns whether the last full walk is too old to resume from the change feeds.
+     *
+     * @param state The persisted crawl state.
+     * @param paramMap The parameters for the data store.
+     * @return true when every scope has to be walked again.
+     */
+    protected boolean isFullWalkDue(final DriveCrawlState state, final DataStoreParams paramMap) {
+        if (state.getLastFullWalk() == null) {
+            return true;
+        }
+        long hours = DEFAULT_FULL_WALK_INTERVAL_HOURS;
+        final String value = paramMap.getAsString(FULL_WALK_INTERVAL_HOURS);
+        if (StringUtil.isNotBlank(value)) {
+            try {
+                hours = Long.parseLong(value.trim());
+            } catch (final NumberFormatException e) {
+                logger.warn("Invalid {}: {}. Using {}.", FULL_WALK_INTERVAL_HOURS, value, hours, e);
+            }
+        }
+        return hours > 0 && System.currentTimeMillis() - state.getLastFullWalk() >= TimeUnit.HOURS.toMillis(hours);
     }
 
     /**
