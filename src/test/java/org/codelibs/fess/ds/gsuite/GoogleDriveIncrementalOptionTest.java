@@ -15,11 +15,8 @@
  */
 package org.codelibs.fess.ds.gsuite;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.Date;
 import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.Map;
 import org.codelibs.fess.util.ComponentUtil;
 import org.codelibs.fess.ds.callback.IndexUpdateCallback;
@@ -148,18 +145,6 @@ public class GoogleDriveIncrementalOptionTest extends UnitDsTestCase {
     public void test_storeData_fullCrawlDocumentsKeepTheExpiration() {
         final String expires = ComponentUtil.getFessConfig().getIndexFieldExpires();
         assertTrue(storedDefaults("incremental=false").containsKey(expires));
-    }
-
-    /**
-     * Tokens recorded by 15.10 belong to documents that still expire, so they must not be resumed.
-     */
-    @Test
-    public void test_buildCrawlSignature_discardsStateOfTheExpiringFormat() throws Exception {
-        final String previous = HexFormat.of()
-                .formatHex(MessageDigest.getInstance("SHA-256")
-                        .digest("crawl_target=shared_drives\nimpersonate_user=\nuser_query=\nquery=\ncorpora=allDrives\nspaces="
-                                .getBytes(StandardCharsets.UTF_8)));
-        assertFalse(previous.equals(new GoogleDriveDataStore().buildCrawlSignature(new DataStoreParams())));
     }
 
     private Map<String, Object> storedDefaults(final String handlerParameter) {

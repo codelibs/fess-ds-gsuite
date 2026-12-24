@@ -54,6 +54,9 @@ public class DriveCrawlState {
     /** The handler parameter key holding the hash of the crawl scope configuration. */
     public static final String CRAWL_SIGNATURE = "crawl_signature";
 
+    /** The handler parameter key holding when the last full walk of every scope started. */
+    public static final String LAST_FULL_WALK = "last_full_walk";
+
     /** The prefix of a shared drive scope key. */
     protected static final String DRIVE_SCOPE_PREFIX = "drive:";
 
@@ -68,6 +71,9 @@ public class DriveCrawlState {
 
     /** The hash of the crawl scope configuration of the previous run. */
     protected String signature;
+
+    /** When the last full walk started, in epoch milliseconds, or null when none is recorded. */
+    protected Long lastFullWalk;
 
     /** Whether anything changed since the state was loaded. */
     protected boolean dirty;
@@ -84,6 +90,15 @@ public class DriveCrawlState {
         }
         final Map<String, String> paramMap = dataConfig.getHandlerParameterMap();
         signature = paramMap.get(CRAWL_SIGNATURE);
+        final String walkedAt = paramMap.get(LAST_FULL_WALK);
+        if (StringUtil.isNotBlank(walkedAt)) {
+            try {
+                lastFullWalk = Long.valueOf(walkedAt.trim());
+            } catch (final NumberFormatException e) {
+                // an unreadable time counts as none, which leads to a full walk
+                logger.warn("Failed to parse {}: {}", LAST_FULL_WALK, walkedAt, e);
+            }
+        }
         final String json = paramMap.get(START_PAGE_TOKENS);
         if (StringUtil.isNotBlank(json)) {
             try {
@@ -167,6 +182,34 @@ public class DriveCrawlState {
     }
 
     /**
+     * Returns when the last full walk of every scope started.
+     *
+     * @return The time in epoch milliseconds, or null when none is recorded.
+     */
+    public Long getLastFullWalk() {
+        return lastFullWalk;
+    }
+
+    /**
+     * Sets when the last full walk of every scope started.
+     *
+     * @param time The time in epoch milliseconds.
+     */
+    public void setLastFullWalk(final long time) {
+        lastFullWalk = time;
+        dirty = true;
+    }
+
+    /**
+     * Returns whether any scope has a stored token.
+     *
+     * @return true when at least one scope would resume from its change feed.
+     */
+    public boolean hasTokens() {
+        return !tokens.isEmpty();
+    }
+
+    /**
      * Writes the state back into the data configuration when anything changed.
      */
     public void save() {
@@ -207,6 +250,9 @@ public class DriveCrawlState {
         pending.put(START_PAGE_TOKENS, toJson());
         if (signature != null) {
             pending.put(CRAWL_SIGNATURE, signature);
+        }
+        if (lastFullWalk != null) {
+            pending.put(LAST_FULL_WALK, lastFullWalk.toString());
         }
 
         final StringBuilder buf = new StringBuilder();

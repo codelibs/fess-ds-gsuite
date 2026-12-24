@@ -152,10 +152,13 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     protected static final String DELETE_OLD_DOCS = "delete_old_docs";
 
     /**
-     * Part of the crawl signature. It changes when the indexed documents have to be written again, which
-     * discards the stored start page tokens and makes the next run walk everything once.
+     * Parameter key for how often an incremental crawl walks everything again, in hours. A value of 0 or
+     * less turns the periodic walk off.
      */
-    protected static final String INDEX_FORMAT = "index_format=2";
+    protected static final String FULL_WALK_INTERVAL_HOURS = "full_walk_interval_hours";
+
+    /** Below a day, so that a daily schedule walks everything on every run despite its jitter. */
+    protected static final long DEFAULT_FULL_WALK_INTERVAL_HOURS = 23L;
 
     /** Parameter key for the crawl target. */
     protected static final String CRAWL_TARGET = "crawl_target";
@@ -728,8 +731,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 USER_QUERY + "=" + paramMap.getAsString(USER_QUERY, StringUtil.EMPTY), //
                 "query=" + paramMap.getAsString("query", StringUtil.EMPTY), //
                 "corpora=" + paramMap.getAsString("corpora", GSuiteClient.ALL_DRIVES), //
-                "spaces=" + paramMap.getAsString("spaces", StringUtil.EMPTY), //
-                INDEX_FORMAT);
+                "spaces=" + paramMap.getAsString("spaces", StringUtil.EMPTY));
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(source.getBytes(StandardCharsets.UTF_8)));
         } catch (final NoSuchAlgorithmException e) {
@@ -766,8 +768,40 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         if (!state.isCompatible(signature)) {
             logger.info("The crawl configuration changed. Discarding the stored start page tokens and crawling every scope in full.");
             state.clearTokens();
+        } else if (isFullWalkDue(state, paramMap)) {
+            // a permission change on a shared drive or a folder reports no change for the files that
+            // inherit it, so only reading every file again brings their roles up to date
+            logger.info("Crawling every scope in full to bring the permissions of unchanged files up to date.");
+            state.clearTokens();
         }
         state.setSignature(signature);
+        if (!state.hasTokens()) {
+            // saved only when the crawl finished, like the tokens
+            state.setLastFullWalk(System.currentTimeMillis());
+        }
+    }
+
+    /**
+     * Returns whether the last full walk is too old to resume from the change feeds.
+     *
+     * @param state The persisted crawl state.
+     * @param paramMap The parameters for the data store.
+     * @return true when every scope has to be walked again.
+     */
+    protected boolean isFullWalkDue(final DriveCrawlState state, final DataStoreParams paramMap) {
+        if (state.getLastFullWalk() == null) {
+            return true;
+        }
+        long hours = DEFAULT_FULL_WALK_INTERVAL_HOURS;
+        final String value = paramMap.getAsString(FULL_WALK_INTERVAL_HOURS);
+        if (StringUtil.isNotBlank(value)) {
+            try {
+                hours = Long.parseLong(value.trim());
+            } catch (final NumberFormatException e) {
+                logger.warn("Invalid {}: {}. Using {}.", FULL_WALK_INTERVAL_HOURS, value, hours, e);
+            }
+        }
+        return hours > 0 && System.currentTimeMillis() - state.getLastFullWalk() >= TimeUnit.HOURS.toMillis(hours);
     }
 
     /**

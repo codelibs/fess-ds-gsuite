@@ -144,6 +144,7 @@ For files other than Google native formats, a download or extraction failure is 
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `incremental` | `false` | Crawl only the Drive change feed |
+| `full_walk_interval_hours` | `23` | Walk everything again after this many hours; `0` turns it off |
 
 An incremental crawl forces `delete_old_docs=false`, because a run that only sees changed
 documents would otherwise sweep away every document it did not touch. The plugin writes
@@ -151,11 +152,16 @@ documents would otherwise sweep away every document it did not touch. The plugin
 change feed position between runs; leave both to the plugin.
 
 The documents of an incremental configuration have no expiration date, because unchanged files are not
-written again, so "Delete old documents" does not remove them. To drop the documents of files that vanished
-without the change feed reporting it, run the configuration once with `incremental=false`. Whenever you set
-`incremental` back to `true`, also delete the `crawl_signature` line: the next run then walks everything again
-instead of leaving the documents of the full crawls to expire. After an upgrade
-from 15.10 or earlier, the first incremental run walks everything once.
+written again, so "Delete old documents" does not remove them.
+
+A change to the permissions of a shared drive or a folder is not reported for the files that inherit it.
+The crawl therefore walks everything again when the last full walk started at least
+`full_walk_interval_hours` (default `23`, so a daily schedule walks everything each time) ago, and such a
+change takes up to that long to apply to search results. `0` turns the periodic walk off. The first
+incremental run after an upgrade from 15.10 or earlier walks everything.
+
+To drop the documents of files that vanished without the change feed reporting it, run the configuration
+once with `incremental=false`. When you set `incremental` back to `true`, delete the `last_full_walk` line.
 
 ### Scripts
 
