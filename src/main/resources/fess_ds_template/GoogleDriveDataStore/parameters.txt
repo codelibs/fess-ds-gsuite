@@ -1,0 +1,5 @@
+private_key=
+private_key_id=
+client_email=
+impersonate_user=
+crawl_target=shared_drives
