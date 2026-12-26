@@ -56,6 +56,7 @@ import org.codelibs.fess.helper.CrawlerStatsHelper.StatsAction;
 import org.codelibs.fess.helper.CrawlerStatsHelper.StatsKeyObject;
 import org.codelibs.fess.helper.PermissionHelper;
 import org.codelibs.fess.mylasta.direction.FessConfig;
+import org.codelibs.fess.opensearch.client.BulkRejectedException;
 import org.codelibs.fess.opensearch.config.exentity.DataConfig;
 import org.codelibs.fess.util.ComponentUtil;
 import org.codelibs.fesen.opensearch.index.query.QueryBuilder;
@@ -676,6 +677,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final boolean drained = executorService.awaitTermination(getThreadPoolTimeoutSeconds(paramMap), TimeUnit.SECONDS);
             if (state != null) {
                 if (alive && drained) {
+                    // the last documents are sent here: saving the tokens first would lose them if the request failed
+                    commitDocuments(callback);
                     state.save();
                 } else {
                     logger.warn("The crawl did not finish, so the start page tokens are left untouched "
@@ -686,6 +689,24 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             throw new InterruptedRuntimeException(e);
         } finally {
             executorService.shutdownNow();
+        }
+    }
+
+    /**
+     * Sends the documents still waiting in the callback. A document rejected for its own content would be
+     * rejected on every run, so such a rejection is only logged; the callback has already stored its failure
+     * URL. Every other failure is thrown.
+     *
+     * @param callback The callback to index the files.
+     */
+    private void commitDocuments(final IndexUpdateCallback callback) {
+        try {
+            callback.commit();
+        } catch (final BulkRejectedException e) {
+            if (e.isEngineFailure()) {
+                throw e;
+            }
+            logger.warn("Some documents were rejected and are not indexed.", e);
         }
     }
 

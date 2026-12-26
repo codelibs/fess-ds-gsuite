@@ -382,7 +382,8 @@ public class GoogleDriveCrawlSignatureTest extends UnitDsTestCase {
                 // indexing is out of scope here
             }
         };
-        dataStore.storeFiles(dataConfig, null, configMap, paramMap, new HashMap<>(), new HashMap<>(), client);
+        dataStore.storeFiles(dataConfig, GoogleDriveChangeHandlingTest.newCommitCallback(() -> {}), configMap, paramMap, new HashMap<>(),
+                new HashMap<>(), client);
     }
 
     /**
