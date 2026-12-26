@@ -24,6 +24,7 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Consumer;
 
+import org.codelibs.fess.opensearch.client.BulkRejectedException;
 import org.codelibs.fess.ds.callback.IndexUpdateCallback;
 import org.codelibs.fess.entity.DataStoreParams;
 import org.codelibs.fess.exception.DataStoreException;
@@ -286,6 +287,51 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
         } finally {
             client.close();
         }
+    }
+
+    /**
+     * A document rejected for its own content would be rejected again, so it must not hold the tokens back.
+     */
+    @Test
+    public void test_storeFiles_rejectedDocumentStillSavesTheTokens() {
+        final CapturingDataStore dataStore = new CapturingDataStore();
+        final StubClient client = newStubClient();
+        try {
+            runStoreFiles(dataStore, newDataConfig("incremental=true"), client, newCommitCallback(() -> {
+                throw newRejection(false);
+            }));
+
+            assertEquals(1, dataStore.crawlState.updates.get());
+        } finally {
+            client.close();
+        }
+    }
+
+    /**
+     * A document the search engine could not take may be fine, so it has to be read again.
+     */
+    @Test
+    public void test_storeFiles_engineRejectionSavesNoTokens() {
+        final CapturingDataStore dataStore = new CapturingDataStore();
+        final StubClient client = newStubClient();
+        final BulkRejectedException failure = newRejection(true);
+        try {
+            runStoreFiles(dataStore, newDataConfig("incremental=true"), client, newCommitCallback(() -> {
+                throw failure;
+            }));
+            fail("an engine failure must fail the crawl");
+        } catch (final BulkRejectedException e) {
+            assertSame(failure, e);
+            assertEquals(0, dataStore.crawlState.updates.get());
+        } finally {
+            client.close();
+        }
+    }
+
+    private static BulkRejectedException newRejection(final boolean engineFailure) {
+        return new BulkRejectedException("Rejected documents",
+                List.of(new BulkRejectedException.RejectedDocument("https://drive.google.com/file/d/f1/view", "1", "rejected")),
+                engineFailure);
     }
 
     /**
