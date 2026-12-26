@@ -32,6 +32,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
@@ -142,6 +143,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * crawl may run several clients.
      */
     protected static final String PERMISSION_RESOLVERS = "permission_resolvers";
+
+    /** Config map key holding the flag that keeps the stored start page tokens of the run. */
+    private static final String HOLD_START_PAGE_TOKENS = "hold_start_page_tokens";
 
     /** Parameter key that enables incremental crawling. */
     protected static final String INCREMENTAL = "incremental";
@@ -624,9 +628,10 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * <p>
      * When the configuration is incremental every scope is walked through its own change feed
      * instead of a full listing, and the start page tokens are persisted once the executor has
-     * drained. They are <em>not</em> persisted when the crawl was stopped or the executor did not
-     * drain in time: an advanced token would silently skip the changes whose files never reached the
-     * index.
+     * drained. They are <em>not</em> persisted when the crawl was stopped, the executor did not
+     * drain in time, the permissions of a file could not be fetched (other than by a refusal) or a
+     * document without readers could not be deleted: an advanced token would silently skip the
+     * changes that never reached the index.
      * </p>
      * <p>
      * The tokens are checked against {@link #buildCrawlSignature} before anything is crawled, so a
@@ -653,6 +658,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         final DriveCrawlState state = isIncrementalConfig(dataConfig) ? newCrawlState(dataConfig) : null;
         // A stored token is only meaningful for the configuration it was taken in.
         applyCrawlSignature(state, paramMap);
+        // set when the next run has to read the same changes again
+        final AtomicBoolean holdTokens = new AtomicBoolean();
+        configMap.put(HOLD_START_PAGE_TOKENS, holdTokens);
         // A file shared with several users shows up once per viewpoint, so index it once.
         final Set<String> crawledFileIds = ConcurrentHashMap.newKeySet();
         final ExecutorService executorService = newFixedThreadPool(Integer.parseInt(paramMap.getAsString(NUMBER_OF_THREADS, "1")));
@@ -676,7 +684,10 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             executorService.shutdown();
             final boolean drained = executorService.awaitTermination(getThreadPoolTimeoutSeconds(paramMap), TimeUnit.SECONDS);
             if (state != null) {
-                if (alive && drained) {
+                if (alive && drained && holdTokens.get()) {
+                    logger.warn("Some permissions could not be fetched or applied, so the start page tokens are left untouched "
+                            + "and the next run reads the same changes again.");
+                } else if (alive && drained) {
                     // the last documents are sent here: saving the tokens first would lose them if the request failed
                     commitDocuments(callback);
                     state.save();
@@ -1193,6 +1204,50 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     }
 
     /**
+     * Drops the document this data configuration indexed for a file whose ACL resolves to nothing or
+     * whose own permissions Drive refuses to list, so that it does not stay searchable with the roles
+     * of an earlier run.
+     * <p>
+     * This runs for a full crawl as well: the stale document sweep keeps a document until it
+     * expires. The match is the URL and the config id, the pair Fess itself uses to replace the
+     * document of a file whose roles changed.
+     * </p>
+     *
+     * @param dataConfig The data configuration, whose config id scopes the deletion.
+     * @param configMap The configuration map.
+     * @param url The URL of the file.
+     */
+    protected void deleteUnreadableDocument(final DataConfig dataConfig, final Map<String, Object> configMap, final String url) {
+        final String configId = dataConfig == null ? null : dataConfig.getConfigId();
+        if (StringUtil.isBlank(configId) || StringUtil.isBlank(url)) {
+            return;
+        }
+        final FessConfig fessConfig = ComponentUtil.getFessConfig();
+        try {
+            final long deleted = deleteDocumentByQuery(QueryBuilders.boolQuery()
+                    .filter(QueryBuilders.termQuery(fessConfig.getIndexFieldConfigId(), configId))
+                    .filter(QueryBuilders.termQuery(fessConfig.getIndexFieldUrl(), url)));
+            if (logger.isDebugEnabled()) {
+                logger.debug("Deleted {} documents. (url: {})", deleted, url);
+            }
+        } catch (final Exception e) {
+            logger.warn("Failed to delete the document. (url: {})", url, e);
+            holdStartPageTokens(configMap);
+        }
+    }
+
+    /**
+     * Keeps the stored start page tokens of this run, so that the next run reads the same changes.
+     *
+     * @param configMap The configuration map.
+     */
+    private void holdStartPageTokens(final Map<String, Object> configMap) {
+        if (configMap.get(HOLD_START_PAGE_TOKENS) instanceof final AtomicBoolean holdTokens) {
+            holdTokens.set(true);
+        }
+    }
+
+    /**
      * Submits one file for processing unless the crawl was stopped or the file was already seen.
      * <p>
      * The de-duplication is the single atomic {@link Set#add(Object)} on a concurrent set: a
@@ -1444,10 +1499,23 @@ public class GoogleDriveDataStore extends AbstractDataStore {
 
             // Resolve the ACL before downloading anything: a document that is going to be skipped
             // must not cost an export or a Tika extraction.
-            final List<String> permissions = getFilePermissions(configMap, localParamMap, client, file);
+            final List<String> permissions;
+            try {
+                permissions = getFilePermissions(configMap, localParamMap, client, file);
+            } catch (final Exception e) {
+                if (DrivePermissionResolver.isAccessRefused(e)) {
+                    deleteUnreadableDocument(dataConfig, configMap, url);
+                } else {
+                    holdStartPageTokens(configMap);
+                }
+                throw e;
+            }
             if (permissions.isEmpty()) {
                 logger.warn("Skipped {} because no permission could be resolved. "
                         + "Set default_permissions to index documents whose ACL is empty.", url);
+                if (!getPermissionResolver(configMap, client, localParamMap).isDriveAclRefused(file)) {
+                    deleteUnreadableDocument(dataConfig, configMap, url);
+                }
                 crawlerStatsHelper.discard(statsKey);
                 return;
             }
@@ -1551,7 +1619,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * The resolved Drive ACL wins. When it is empty, {@link #DEFAULT_PERMISSIONS} is used instead
      * -- it is a fallback, not an addition. When that is empty too the returned list is empty, and
      * the caller must skip the document: indexing a document with no role at all disables the Fess
-     * permission filter for it and makes it visible to every user.
+     * permission filter for it and makes it visible to every user. The document indexed earlier is
+     * deleted too, unless the list is empty because a shared drive ACL was refused.
      * </p>
      * @param configMap The configuration map.
      * @param paramMap The parameters for the data store.

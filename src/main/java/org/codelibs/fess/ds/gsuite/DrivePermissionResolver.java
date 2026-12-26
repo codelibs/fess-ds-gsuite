@@ -26,8 +26,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codelibs.core.lang.StringUtil;
 import org.codelibs.fess.entity.DataStoreParams;
+import org.codelibs.fess.exception.DataStoreException;
 import org.codelibs.fess.util.ComponentUtil;
 
+import com.google.api.client.googleapis.json.GoogleJsonResponseException;
 import com.google.api.services.drive.model.File;
 import com.google.api.services.drive.model.Permission;
 import com.google.api.services.drive.model.User;
@@ -70,6 +72,12 @@ public class DrivePermissionResolver {
     /** Roles of a shared drive, keyed by drive ID. permissions.list runs once per drive. */
     protected final Map<String, List<String>> driveRoleCache = new ConcurrentHashMap<>();
 
+    /** The shared drives whose permissions could not be fetched, keyed by drive ID. */
+    protected final Map<String, DataStoreException> driveFailureCache = new ConcurrentHashMap<>();
+
+    /** The shared drives whose permissions this client was refused. */
+    protected final Set<String> refusedDrives = ConcurrentHashMap.newKeySet();
+
     /**
      * Constructs a resolver bound to a single client.
      *
@@ -101,6 +109,8 @@ public class DrivePermissionResolver {
      *
      * @param file The file.
      * @return The distinct search roles. Never null, but possibly empty.
+     * @throws DataStoreException if permissions could not be fetched. A refused fetch for a shared
+     *             drive is not thrown, see {@link #getDriveRoles(String)}.
      */
     public List<String> resolve(final File file) {
         final Set<String> roles = new LinkedHashSet<>();
@@ -127,24 +137,71 @@ public class DrivePermissionResolver {
     /**
      * Returns the roles of a shared drive, calling permissions.list at most once per drive ID.
      * <p>
-     * A failure is logged and cached as an empty list so that a broken drive does not trigger one
-     * failing request per file. The caller then falls back to {@code default_permissions}, and the
-     * document is skipped when that is unset.
+     * A refused request (see {@link #isAccessRefused(Throwable)}) is logged and cached as an empty
+     * list. The caller then falls back to {@code default_permissions}, and the file is skipped when
+     * that is unset, see {@link #isDriveAclRefused(File)}. Any other failure says nothing about who can read the drive, so it is
+     * thrown, and remembered so that a broken drive does not trigger one failing request per file.
      * </p>
      *
      * @param driveId The shared drive ID.
      * @return The roles of the shared drive. Never null, but possibly empty.
+     * @throws DataStoreException if the permissions could not be fetched.
      */
     protected List<String> getDriveRoles(final String driveId) {
         return driveRoleCache.computeIfAbsent(driveId, id -> {
+            final DataStoreException failure = driveFailureCache.get(id);
+            if (failure != null) {
+                throw failure;
+            }
             final Set<String> roles = new LinkedHashSet<>();
             try {
                 addPermissionRoles(roles, listPermissions(id, true));
             } catch (final Exception e) {
+                if (!isAccessRefused(e)) {
+                    final DataStoreException wrapped = new DataStoreException("Failed to get the permissions of a shared drive: " + id, e);
+                    driveFailureCache.put(id, wrapped);
+                    throw wrapped;
+                }
+                refusedDrives.add(id);
                 logger.warn("Failed to get the permissions of a shared drive: {}", id, e);
             }
             return new ArrayList<>(roles);
         });
+    }
+
+    /**
+     * Returns whether the ACL of the shared drive of a resolved file was refused to this client. An
+     * empty result of {@link #resolve(File)} is then no statement about who can read the file: a user
+     * who is not a domain administrator is refused while the administrator is not.
+     *
+     * @param file A file that has been resolved.
+     * @return true when the file depends on a shared drive ACL that was refused.
+     */
+    protected boolean isDriveAclRefused(final File file) {
+        return (file.getPermissions() == null || file.getPermissions().isEmpty()) && StringUtil.isNotBlank(file.getDriveId())
+                && refusedDrives.contains(file.getDriveId());
+    }
+
+    /**
+     * Returns whether a failed permissions.list means that this identity may not read the ACL, as
+     * opposed to a failure that may not happen again, such as a server error or an exhausted quota.
+     * Only an error Drive reported counts: a 403 without error details may come from a proxy or from
+     * the token request.
+     *
+     * @param t The failure.
+     * @return true for a 404, or a 403 that does not report a rate limit or a quota.
+     */
+    protected static boolean isAccessRefused(final Throwable t) {
+        if (!(t.getCause() instanceof final GoogleJsonResponseException e) || e.getDetails() == null) {
+            return false;
+        }
+        if (e.getStatusCode() != 403) {
+            return e.getStatusCode() == 404;
+        }
+        // e.g. dailyLimitExceeded and quotaExceeded, which isRetryable does not cover
+        final String content = e.getContent();
+        return !GSuiteClient.isRetryable(e)
+                && (content == null || !content.contains("LimitExceeded\"") && !content.contains("\"quotaExceeded\""));
     }
 
     /**
