@@ -1,0 +1,27 @@
+Upgrading
+=========
+
+## 15.11
+
+### Shared drive documents indexed with `crawl_target=users`
+
+Earlier versions read shared drive items from the change feeds of users in an incremental crawl, although
+the full listing of a user does not include them. The change feed of a user no longer includes them, so
+the documents already indexed that way get no further changes, and those without an expiration date stay
+in the index. If you crawl with `crawl_target=users` and `incremental=true`, run the data configuration
+once to delete them:
+
+1. Set `incremental=false`, and remove a `delete_old_docs=false` line if there is one.
+2. Run the crawl. When it completes, it deletes the documents without an expiration date that it did
+   not write, including those of shared drive files. It also deletes those of a user whose Drive it
+   could not list, so check the log for listing failures.
+3. Set `incremental=true` again and delete the `last_full_walk` line. The next run then walks everything
+   and indexes the documents without an expiration date again.
+
+To keep the files of your domain's shared drives searchable, use `crawl_target=both` instead, which crawls
+each of those drives itself. With `both`, the next full walk brings their documents up to date; if
+`full_walk_interval_hours` is `0`, delete the `last_full_walk` line once.
+
+Shared drives of another organization are never crawled as shared drives, because only the drives of your
+domain are listed. With `both` too, the documents of their files that were indexed from the change feeds of
+users stay as they are, so follow the steps above to delete them.

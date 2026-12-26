@@ -327,6 +327,48 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         }
     }
 
+    /** Another data config may index the same URL, and its document is not for this crawl to delete. */
+    @Test
+    public void test_trashedFileIsDeletedFromThisDataConfigOnly() {
+        registerHelpers();
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newFile("f1").setTrashed(Boolean.TRUE));
+
+            crawl(client, true, null);
+
+            assertDeleted(URL);
+            assertTokensSaved();
+        }
+    }
+
+    /** The change would not be reported again once the token moved past it. */
+    @Test
+    public void test_failedDeletionOfATrashedFileHoldsTheTokens() {
+        registerHelpers();
+        deleteFailure = new IllegalStateException("search engine is down");
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newFile("f1").setTrashed(Boolean.TRUE));
+
+            crawl(client, true, null);
+
+            assertTokensHeld();
+        }
+    }
+
+    /** A removed change names the file only, and it would not be reported again either. */
+    @Test
+    public void test_failedDeletionOfARemovedFileHoldsTheTokens() {
+        registerHelpers();
+        deleteFailure = new IllegalStateException("search engine is down");
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.feed.add(new Change().setFileId("f1").setRemoved(Boolean.TRUE));
+
+            crawl(client, true, null);
+
+            assertTokensHeld();
+        }
+    }
+
     /** The stale document sweep keeps documents that have not expired yet, so a full crawl deletes too. */
     @Test
     public void test_fullCrawlRemovesTheDocumentOfAFileWithoutReaders() {

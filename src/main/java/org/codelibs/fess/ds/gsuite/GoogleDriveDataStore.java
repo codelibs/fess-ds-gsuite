@@ -685,8 +685,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final boolean drained = executorService.awaitTermination(getThreadPoolTimeoutSeconds(paramMap), TimeUnit.SECONDS);
             if (state != null) {
                 if (alive && drained && holdTokens.get()) {
-                    logger.warn("Some permissions could not be fetched or applied, so the start page tokens are left untouched "
-                            + "and the next run reads the same changes again.");
+                    logger.warn("Some permissions could not be fetched or applied, or some documents could not be deleted, so the "
+                            + "start page tokens are left untouched and the next run reads the same changes again.");
                 } else if (alive && drained) {
                     // the last documents are sent here: saving the tokens first would lose them if the request failed
                     commitDocuments(callback);
@@ -1074,9 +1074,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final File file = change.getFile();
             if (isDeletion(change)) {
                 if (file != null) {
-                    deleteFile(configMap, paramMap, file);
+                    deleteFile(dataConfig, configMap, paramMap, file);
                 } else {
-                    deleteFileById(dataConfig, change.getFileId());
+                    deleteFileById(dataConfig, configMap, change.getFileId());
                 }
                 return;
             }
@@ -1114,23 +1114,14 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * {@link #getUrl}, so the two stay in step.
      * </p>
      *
+     * @param dataConfig The data configuration, whose config id scopes the deletion.
      * @param configMap The configuration map.
      * @param paramMap The parameters for the data store.
      * @param file The removed file.
      */
-    protected void deleteFile(final Map<String, Object> configMap, final DataStoreParams paramMap, final File file) {
-        final String url = getUrl(configMap, paramMap, file);
-        if (StringUtil.isBlank(url)) {
-            return;
-        }
-        try {
-            final long deleted = deleteDocumentByUrl(url);
-            if (logger.isDebugEnabled()) {
-                logger.debug("Deleted {} documents. (url: {})", deleted, url);
-            }
-        } catch (final Exception e) {
-            logger.warn("Failed to delete the document. (url: {})", url, e);
-        }
+    protected void deleteFile(final DataConfig dataConfig, final Map<String, Object> configMap, final DataStoreParams paramMap,
+            final File file) {
+        deleteDocument(dataConfig, configMap, getUrl(configMap, paramMap, file));
     }
 
     /**
@@ -1156,9 +1147,10 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * </p>
      *
      * @param dataConfig The data configuration, whose config id scopes the deletion.
+     * @param configMap The configuration map.
      * @param fileId The Drive file id.
      */
-    protected void deleteFileById(final DataConfig dataConfig, final String fileId) {
+    protected void deleteFileById(final DataConfig dataConfig, final Map<String, Object> configMap, final String fileId) {
         if (StringUtil.isBlank(fileId)) {
             return;
         }
@@ -1179,17 +1171,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             }
         } catch (final Exception e) {
             logger.warn("Failed to delete the documents. (fileId: {})", fileId, e);
+            holdStartPageTokens(configMap);
         }
-    }
-
-    /**
-     * Deletes every indexed document with the given URL. Separated so tests can capture the deletion.
-     *
-     * @param url The URL of the documents to delete.
-     * @return The number of deleted documents.
-     */
-    protected long deleteDocumentByUrl(final String url) {
-        return ComponentUtil.getIndexingHelper().deleteDocumentByUrl(ComponentUtil.getSearchEngineClient(), url);
     }
 
     /**
@@ -1204,20 +1187,21 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     }
 
     /**
-     * Drops the document this data configuration indexed for a file whose ACL resolves to nothing or
-     * whose own permissions Drive refuses to list, so that it does not stay searchable with the roles
-     * of an earlier run.
+     * Drops the document this data configuration indexed for a file: one that was trashed or removed,
+     * one whose ACL resolves to nothing, or one whose own permissions Drive refuses to list, so that
+     * it does not stay searchable with the roles of an earlier run.
      * <p>
      * This runs for a full crawl as well: the stale document sweep keeps a document until it
      * expires. The match is the URL and the config id, the pair Fess itself uses to replace the
-     * document of a file whose roles changed.
+     * document of a file whose roles changed. A failed deletion keeps the start page tokens, so that
+     * the next run reads the change again.
      * </p>
      *
      * @param dataConfig The data configuration, whose config id scopes the deletion.
      * @param configMap The configuration map.
      * @param url The URL of the file.
      */
-    protected void deleteUnreadableDocument(final DataConfig dataConfig, final Map<String, Object> configMap, final String url) {
+    protected void deleteDocument(final DataConfig dataConfig, final Map<String, Object> configMap, final String url) {
         final String configId = dataConfig == null ? null : dataConfig.getConfigId();
         if (StringUtil.isBlank(configId) || StringUtil.isBlank(url)) {
             return;
@@ -1504,7 +1488,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 permissions = getFilePermissions(configMap, localParamMap, client, file);
             } catch (final Exception e) {
                 if (DrivePermissionResolver.isAccessRefused(e)) {
-                    deleteUnreadableDocument(dataConfig, configMap, url);
+                    deleteDocument(dataConfig, configMap, url);
                 } else {
                     holdStartPageTokens(configMap);
                 }
@@ -1514,7 +1498,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 logger.warn("Skipped {} because no permission could be resolved. "
                         + "Set default_permissions to index documents whose ACL is empty.", url);
                 if (!getPermissionResolver(configMap, client, localParamMap).isDriveAclRefused(file)) {
-                    deleteUnreadableDocument(dataConfig, configMap, url);
+                    deleteDocument(dataConfig, configMap, url);
                 }
                 crawlerStatsHelper.discard(statsKey);
                 return;

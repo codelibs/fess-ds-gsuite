@@ -59,9 +59,6 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
      */
     protected static class CapturingDataStore extends GoogleDriveDataStore {
 
-        /** Every URL deleted by an exact match. */
-        protected final List<String> deletedUrls = Collections.synchronizedList(new ArrayList<>());
-
         /** Every query handed to the indexing helper. */
         protected final List<QueryBuilder> deleteQueries = Collections.synchronizedList(new ArrayList<>());
 
@@ -70,12 +67,6 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
 
         /** The crawl state handed out by newCrawlState, or null when the crawl is not incremental. */
         protected DriveCrawlStateTest.CapturingState crawlState;
-
-        @Override
-        protected long deleteDocumentByUrl(final String url) {
-            deletedUrls.add(url);
-            return 1L;
-        }
 
         @Override
         protected long deleteDocumentByQuery(final QueryBuilder queryBuilder) {
@@ -343,9 +334,8 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
     public void test_deleteFileById_scopesTheWildcardByConfigId() {
         final CapturingDataStore dataStore = new CapturingDataStore();
         final DataConfig dataConfig = newDataConfig("incremental=true");
-        dataStore.deleteFileById(dataConfig, "F1");
+        dataStore.deleteFileById(dataConfig, new HashMap<>(), "F1");
 
-        assertTrue("no URL can be guessed from an id alone", dataStore.deletedUrls.isEmpty());
         assertEquals(1, dataStore.deleteQueries.size());
         final BoolQueryBuilder query = (BoolQueryBuilder) dataStore.deleteQueries.get(0);
         assertEquals(2, query.filter().size());
@@ -370,10 +360,22 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
         final File file = new File();
         file.setId("F2");
         file.setWebViewLink("https://docs.google.com/document/d/F2/edit");
-        dataStore.deleteFile(new HashMap<>(), new DataStoreParams(), file);
+        final DataConfig dataConfig = newDataConfig("incremental=true");
+        dataStore.deleteFile(dataConfig, new HashMap<>(), new DataStoreParams(), file);
 
-        assertEquals(List.of("https://docs.google.com/document/d/F2/edit"), dataStore.deletedUrls);
-        assertTrue("an exact URL needs no wildcard", dataStore.deleteQueries.isEmpty());
+        assertEquals(1, dataStore.deleteQueries.size());
+        assertExactDeletion(dataStore.deleteQueries.get(0), dataConfig, "https://docs.google.com/document/d/F2/edit");
+    }
+
+    private void assertExactDeletion(final QueryBuilder queryBuilder, final DataConfig dataConfig, final String url) {
+        final BoolQueryBuilder query = (BoolQueryBuilder) queryBuilder;
+        assertEquals(2, query.filter().size());
+        final TermQueryBuilder configIdFilter = (TermQueryBuilder) query.filter().get(0);
+        assertEquals(ComponentUtil.getFessConfig().getIndexFieldConfigId(), configIdFilter.fieldName());
+        assertEquals(dataConfig.getConfigId(), configIdFilter.value());
+        final TermQueryBuilder urlFilter = (TermQueryBuilder) query.filter().get(1);
+        assertEquals(ComponentUtil.getFessConfig().getIndexFieldUrl(), urlFilter.fieldName());
+        assertEquals(url, urlFilter.value());
     }
 
     /**
@@ -383,10 +385,9 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
     public void test_deleteFileById_ignoresBlankId() {
         final CapturingDataStore dataStore = new CapturingDataStore();
         final DataConfig dataConfig = newDataConfig("incremental=true");
-        dataStore.deleteFileById(dataConfig, null);
-        dataStore.deleteFileById(dataConfig, "  ");
+        dataStore.deleteFileById(dataConfig, new HashMap<>(), null);
+        dataStore.deleteFileById(dataConfig, new HashMap<>(), "  ");
         assertTrue(dataStore.deleteQueries.isEmpty());
-        assertTrue(dataStore.deletedUrls.isEmpty());
     }
 
     /**
@@ -396,10 +397,9 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
     @Test
     public void test_deleteFileById_requiresAConfigId() {
         final CapturingDataStore dataStore = new CapturingDataStore();
-        dataStore.deleteFileById(null, "F1");
-        dataStore.deleteFileById(new DataConfig(), "F1");
+        dataStore.deleteFileById(null, new HashMap<>(), "F1");
+        dataStore.deleteFileById(new DataConfig(), new HashMap<>(), "F1");
         assertTrue(dataStore.deleteQueries.isEmpty());
-        assertTrue(dataStore.deletedUrls.isEmpty());
     }
 
     /**
@@ -496,8 +496,8 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
             assertEquals(List.of("getChanges"), client.calls);
             assertEquals("T1", client.requestedPageToken);
             assertEquals(List.of("f1"), new ArrayList<>(dataStore.processedIds));
-            assertEquals(List.of("https://docs.google.com/spreadsheets/d/f2/edit"), dataStore.deletedUrls);
-            assertEquals(1, dataStore.deleteQueries.size());
+            assertEquals(2, dataStore.deleteQueries.size());
+            assertExactDeletion(dataStore.deleteQueries.get(0), newDataConfig(""), "https://docs.google.com/spreadsheets/d/f2/edit");
             assertEquals("T-NEXT", dataStore.crawlState.getToken("user:legacy"));
             assertEquals("the state is written back once", 1, dataStore.crawlState.updates.get());
         } finally {
