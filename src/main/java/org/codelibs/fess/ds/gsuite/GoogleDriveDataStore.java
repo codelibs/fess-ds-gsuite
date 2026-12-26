@@ -629,9 +629,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * When the configuration is incremental every scope is walked through its own change feed
      * instead of a full listing, and the start page tokens are persisted once the executor has
      * drained. They are <em>not</em> persisted when the crawl was stopped, the executor did not
-     * drain in time, the permissions of a file could not be fetched (other than by a refusal) or a
-     * document without readers could not be deleted: an advanced token would silently skip the
-     * changes that never reached the index.
+     * drain in time, the permissions of a file could not be fetched (other than by a refusal), a
+     * document could not be deleted or a request to index documents failed: an advanced token would
+     * silently skip the changes that never reached the index.
      * </p>
      * <p>
      * The tokens are checked against {@link #buildCrawlSignature} before anything is crawled, so a
@@ -690,7 +690,13 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 } else if (alive && drained) {
                     // the last documents are sent here: saving the tokens first would lose them if the request failed
                     commitDocuments(callback);
-                    state.save();
+                    // a request can also have failed in the middle of the crawl, which went on without its documents
+                    if (callback.getFailure(dataConfig.getConfigId()) != null) {
+                        logger.warn("Some documents were not indexed, so the start page tokens are left untouched "
+                                + "and the next run reads the same changes again.");
+                    } else {
+                        state.save();
+                    }
                 } else {
                     logger.warn("The crawl did not finish, so the start page tokens are left untouched "
                             + "and the next run reads the same changes again.");

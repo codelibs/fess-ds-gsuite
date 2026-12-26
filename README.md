@@ -184,7 +184,8 @@ too: `default_permissions` applies, and without it the file is skipped and the i
 deleted. Any other failure to fetch permissions is recorded as a failure URL and deletes nothing. An
 incremental run then does not save the start page tokens, so the next run reads the same changes again,
 and a full walk that is due repeats on every run, for as long as the failure lasts. The tokens are also
-kept when the document of a trashed or removed file cannot be deleted.
+kept when the document of a trashed or removed file cannot be deleted, and when a request to index
+documents fails.
 
 To drop the documents of files that vanished without the change feed reporting it, run the configuration
 once with `incremental=false`. When you set `incremental` back to `true`, delete the `last_full_walk` line.
