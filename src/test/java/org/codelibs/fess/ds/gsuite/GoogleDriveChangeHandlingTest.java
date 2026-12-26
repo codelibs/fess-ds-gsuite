@@ -208,9 +208,84 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
      * @param client The stub client.
      */
     protected static void runStoreFiles(final CapturingDataStore dataStore, final DataConfig dataConfig, final StubClient client) {
+        runStoreFiles(dataStore, dataConfig, client, newCommitCallback(() -> {}));
+    }
+
+    private static void runStoreFiles(final CapturingDataStore dataStore, final DataConfig dataConfig, final StubClient client,
+            final IndexUpdateCallback callback) {
         final Map<String, Object> configMap = new HashMap<>();
         configMap.put(GoogleDriveDataStore.CRAWL_TARGET, GoogleDriveDataStore.TARGET_LEGACY);
-        dataStore.storeFiles(dataConfig, null, configMap, client.params, new HashMap<>(), new HashMap<>(), client);
+        dataStore.storeFiles(dataConfig, callback, configMap, client.params, new HashMap<>(), new HashMap<>(), client);
+    }
+
+    /**
+     * A callback that indexes nothing and runs the given action on commit.
+     *
+     * @param onCommit The action.
+     * @return The callback.
+     */
+    protected static IndexUpdateCallback newCommitCallback(final Runnable onCommit) {
+        return new IndexUpdateCallback() {
+            @Override
+            public void store(final DataStoreParams paramMap, final Map<String, Object> dataMap) {
+                // no-op
+            }
+
+            @Override
+            public long getDocumentSize() {
+                return 0L;
+            }
+
+            @Override
+            public long getExecuteTime() {
+                return 0L;
+            }
+
+            @Override
+            public void commit() {
+                onCommit.run();
+            }
+        };
+    }
+
+    /**
+     * The last bulk request is sent by commit(), so the tokens may only move forward once it has succeeded.
+     */
+    @Test
+    public void test_storeFiles_commitsBeforeSavingTheTokens() {
+        final CapturingDataStore dataStore = new CapturingDataStore();
+        final StubClient client = newStubClient();
+        final List<Integer> savesAtCommit = new ArrayList<>();
+        try {
+            runStoreFiles(dataStore, newDataConfig("incremental=true"), client,
+                    newCommitCallback(() -> savesAtCommit.add(dataStore.crawlState.updates.get())));
+
+            assertEquals("committed once, before anything was saved", List.of(0), savesAtCommit);
+            assertEquals(1, dataStore.crawlState.updates.get());
+        } finally {
+            client.close();
+        }
+    }
+
+    /**
+     * A failed commit means documents are missing from the index, so the next run has to read the same changes again.
+     */
+    @Test
+    public void test_storeFiles_failedCommitSavesNoTokens() {
+        final CapturingDataStore dataStore = new CapturingDataStore();
+        final StubClient client = newStubClient();
+        final IllegalStateException failure = new IllegalStateException("bulk request failed");
+        try {
+            runStoreFiles(dataStore, newDataConfig("incremental=true"), client, newCommitCallback(() -> {
+                throw failure;
+            }));
+            fail("a failed commit must fail the crawl");
+        } catch (final IllegalStateException e) {
+            assertSame(failure, e);
+            assertEquals(0, dataStore.crawlState.updates.get());
+        } finally {
+            client.close();
+        }
     }
 
     /**

@@ -676,6 +676,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final boolean drained = executorService.awaitTermination(getThreadPoolTimeoutSeconds(paramMap), TimeUnit.SECONDS);
             if (state != null) {
                 if (alive && drained) {
+                    // the last documents are sent here: saving the tokens first would lose them if the request failed
+                    callback.commit();
                     state.save();
                 } else {
                     logger.warn("The crawl did not finish, so the start page tokens are left untouched "
