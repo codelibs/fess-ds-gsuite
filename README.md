@@ -168,6 +168,15 @@ The crawl therefore walks everything again when the last full walk started at le
 change takes up to that long to apply to search results. `0` turns the periodic walk off. The first
 incremental run after an upgrade from 15.10 or earlier walks everything.
 
+A file whose permissions resolve to nothing is also removed from the index if this data config indexed
+it earlier, in a full crawl as well as an incremental one. So is a file whose own permissions Drive
+refuses to list (a `404`, or a `403` that is not a rate limit or quota error). A refusal to list the
+permissions of a shared drive is different, because a user who is not a domain administrator is refused
+too: `default_permissions` applies, and without it the file is skipped and the indexed document is not
+deleted. Any other failure to fetch permissions is recorded as a failure URL and deletes nothing. An
+incremental run then does not save the start page tokens, so the next run reads the same changes again,
+and a full walk that is due repeats on every run, for as long as the failure lasts.
+
 To drop the documents of files that vanished without the change feed reporting it, run the configuration
 once with `incremental=false`. When you set `incremental` back to `true`, delete the `last_full_walk` line.
 

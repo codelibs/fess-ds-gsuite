@@ -1,0 +1,511 @@
+/*
+ * Copyright 2012-2025 CodeLibs Project and the Others.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+ * either express or implied. See the License for the specific language
+ * governing permissions and limitations under the License.
+ */
+package org.codelibs.fess.ds.gsuite;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+import org.codelibs.fesen.opensearch.index.query.BoolQueryBuilder;
+import org.codelibs.fesen.opensearch.index.query.QueryBuilder;
+import org.codelibs.fesen.opensearch.index.query.TermQueryBuilder;
+import org.codelibs.fess.app.service.FailureUrlService;
+import org.codelibs.fess.ds.callback.IndexUpdateCallback;
+import org.codelibs.fess.entity.DataStoreParams;
+import org.codelibs.fess.helper.CrawlerStatsHelper;
+import org.codelibs.fess.helper.FileTypeHelper;
+import org.codelibs.fess.helper.PermissionHelper;
+import org.codelibs.fess.helper.SystemHelper;
+import org.codelibs.fess.mylasta.direction.FessConfig;
+import org.codelibs.fess.opensearch.config.exentity.CrawlingConfig;
+import org.codelibs.fess.opensearch.config.exentity.DataConfig;
+import org.codelibs.fess.opensearch.config.exentity.FailureUrl;
+import org.codelibs.fess.util.ComponentUtil;
+import org.junit.jupiter.api.Test;
+
+import com.google.api.client.http.HttpRequestInitializer;
+import com.google.api.services.drive.model.Change;
+import com.google.api.services.drive.model.File;
+import com.google.auth.oauth2.GoogleCredentials;
+
+/**
+ * Tests that an indexed document does not keep the roles of an earlier run when the permissions of
+ * its file resolve to nothing or cannot be fetched.
+ */
+public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
+
+    private static final String URL = "https://docs.google.com/document/d/f1/edit";
+
+    private final List<QueryBuilder> deleteQueries = new ArrayList<>();
+
+    private final List<Map<String, Object>> stored = new ArrayList<>();
+
+    private final List<String> failureUrls = new ArrayList<>();
+
+    private DriveCrawlStateTest.CapturingState crawlState;
+
+    private RuntimeException deleteFailure;
+
+    private String crawlTarget = GoogleDriveDataStore.TARGET_LEGACY;
+
+    private String startPageTokens = "{\"user:legacy\":\"T1\"}";
+
+    @Override
+    protected String prepareConfigFile() {
+        return "test_app.xml";
+    }
+
+    @Override
+    protected boolean isSuppressTestCaseTransaction() {
+        return true;
+    }
+
+    private void registerHelpers() {
+        ComponentUtil.setFessConfig(new FessConfig.SimpleImpl() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public String getRoleSearchUserPrefix() {
+                return "1";
+            }
+
+            @Override
+            public String getRoleSearchGroupPrefix() {
+                return "2";
+            }
+
+            @Override
+            public String getRoleSearchRolePrefix() {
+                return "R";
+            }
+
+            @Override
+            public String getRoleSearchDeniedPrefix() {
+                return "D";
+            }
+
+            @Override
+            public boolean isLdapIgnoreNetbiosName() {
+                return false;
+            }
+
+            @Override
+            public String getAppEncryptPropertyPattern() {
+                return ".*password|.*key|.*token|.*secret";
+            }
+
+            @Override
+            public String getIndexFieldUrl() {
+                return "url";
+            }
+
+            @Override
+            public String getIndexFieldConfigId() {
+                return "config_id";
+            }
+        });
+        ComponentUtil.register(new SystemHelper(), "systemHelper");
+        ComponentUtil.register(new PermissionHelper() {
+            {
+                systemHelper = new SystemHelper();
+            }
+        }, "permissionHelper");
+        final CrawlerStatsHelper crawlerStatsHelper = new CrawlerStatsHelper();
+        crawlerStatsHelper.init();
+        ComponentUtil.register(crawlerStatsHelper, "crawlerStatsHelper");
+        ComponentUtil.register(new FileTypeHelper(), "fileTypeHelper");
+        ComponentUtil.register(new FailureUrlService() {
+            @Override
+            public FailureUrl store(final CrawlingConfig crawlingConfig, final String errorName, final String url, final Throwable e) {
+                failureUrls.add(url);
+                return null;
+            }
+        }, FailureUrlService.class.getCanonicalName());
+    }
+
+    /** A client that yields a fixed change feed and reads permissions.list from the mock transport. */
+    private static final class FeedClient extends GSuiteClient {
+
+        private final List<Change> feed = new ArrayList<>();
+
+        private final MockDriveTransport transport;
+
+        /** The client of the only directory user. */
+        private FeedClient userClient;
+
+        FeedClient(final MockDriveTransport transport) {
+            super(GSuiteClientApiTest.newFastRetryParams(), transport);
+            this.transport = transport;
+        }
+
+        @Override
+        protected GoogleCredentials createCredentials() {
+            return null;
+        }
+
+        @Override
+        protected HttpRequestInitializer createRequestInitializer(final GoogleCredentials googleCredentials) {
+            return request -> {
+                // no authentication: the transport is a mock
+            };
+        }
+
+        @Override
+        public String getStartPageToken(final String driveId) {
+            return "T-NEW";
+        }
+
+        @Override
+        public String getChanges(final String pageToken, final String driveId, final java.util.function.Consumer<Change> consumer) {
+            // the feed of a shared drive is empty: only the user scope reports changes here
+            if (driveId == null) {
+                feed.forEach(consumer::accept);
+            }
+            return "T-NEXT";
+        }
+
+        @Override
+        public void getDrives(final java.util.function.Consumer<com.google.api.services.drive.model.Drive> consumer) {
+            consumer.accept(new com.google.api.services.drive.model.Drive().setId("D9"));
+        }
+
+        @Override
+        public List<String> listUsers(final String userQuery) {
+            return List.of("user@example.com");
+        }
+
+        @Override
+        public GSuiteClient forUser(final String userEmail) {
+            return userClient;
+        }
+
+        @Override
+        public void getFiles(final String q, final String corpora, final String spaces, final String fields,
+                final java.util.function.Consumer<File> consumer) {
+            feed.forEach(change -> consumer.accept(change.getFile()));
+        }
+
+        private void add(final File file) {
+            feed.add(new Change().setFileId(file.getId()).setFile(file));
+        }
+
+        private void queueError(final int status, final String reason) {
+            transport.queue(status, "application/json; charset=UTF-8",
+                    "{\"error\":{\"code\":" + status + ",\"errors\":[{\"reason\":\"" + reason + "\"}],\"message\":\"" + reason + "\"}}");
+        }
+    }
+
+    private static File newFile(final String id) {
+        return new File().setId(id)
+                .setName(id + ".txt")
+                .setMimeType("text/plain")
+                .setWebViewLink("https://docs.google.com/document/d/" + id + "/edit")
+                .setSize(Long.valueOf(11L));
+    }
+
+    private GoogleDriveDataStore newDataStore() {
+        return new GoogleDriveDataStore() {
+            @Override
+            protected long deleteDocumentByQuery(final QueryBuilder queryBuilder) {
+                if (deleteFailure != null) {
+                    throw deleteFailure;
+                }
+                deleteQueries.add(queryBuilder);
+                return 1L;
+            }
+
+            @Override
+            protected DriveCrawlState newCrawlState(final DataConfig dataConfig) {
+                crawlState = new DriveCrawlStateTest.CapturingState(dataConfig);
+                return crawlState;
+            }
+
+            @Override
+            protected String getFileContents(final GSuiteClient client, final File file, final boolean ignoreError) {
+                return "hello world";
+            }
+
+            @Override
+            protected Object convertValue(final String scriptType, final String template, final Map<String, Object> resultMap) {
+                return template;
+            }
+        };
+    }
+
+    private void crawl(final FeedClient client, final boolean incremental, final String defaultPermissions) {
+        final DataConfig dataConfig = new DataConfig();
+        dataConfig.setId("1");
+        final DataStoreParams paramMap = GSuiteClientApiTest.newFastRetryParams();
+        if (defaultPermissions != null) {
+            paramMap.put(GoogleDriveDataStore.DEFAULT_PERMISSIONS, defaultPermissions);
+        }
+        paramMap.put(GoogleDriveDataStore.CRAWL_TARGET, crawlTarget);
+        if (incremental) {
+            dataConfig.setHandlerParameter("incremental=true\nstart_page_tokens=" + startPageTokens + "\n" + DriveCrawlState.CRAWL_SIGNATURE
+                    + "=" + new GoogleDriveDataStore().buildCrawlSignature(paramMap) + "\n" + DriveCrawlState.LAST_FULL_WALK + "="
+                    + System.currentTimeMillis());
+        }
+        final Map<String, Object> configMap = new HashMap<>();
+        configMap.put(GoogleDriveDataStore.CRAWL_TARGET, crawlTarget);
+        configMap.put(GoogleDriveDataStore.MAX_SIZE, Long.valueOf(10000000L));
+        configMap.put(GoogleDriveDataStore.IGNORE_FOLDER, Boolean.TRUE);
+        configMap.put(GoogleDriveDataStore.IGNORE_ERROR, Boolean.TRUE);
+        configMap.put(GoogleDriveDataStore.SUPPORTED_MIMETYPES, new String[] { ".*" });
+        configMap.put(GoogleDriveDataStore.PERMISSION_RESOLVERS, new ConcurrentHashMap<GSuiteClient, DrivePermissionResolver>());
+        final IndexUpdateCallback callback = new IndexUpdateCallback() {
+            @Override
+            public void store(final DataStoreParams params, final Map<String, Object> dataMap) {
+                stored.add(dataMap);
+            }
+
+            @Override
+            public long getDocumentSize() {
+                return 0L;
+            }
+
+            @Override
+            public long getExecuteTime() {
+                return 0L;
+            }
+
+            @Override
+            public void commit() {
+                // no-op
+            }
+        };
+        newDataStore().storeFiles(dataConfig, callback, configMap, paramMap, Map.of("url", "url"), new HashMap<>(), client);
+    }
+
+    private void assertDeleted(final String url) {
+        assertEquals(1, deleteQueries.size());
+        final BoolQueryBuilder query = (BoolQueryBuilder) deleteQueries.get(0);
+        assertEquals(2, query.filter().size());
+        final TermQueryBuilder configIdFilter = (TermQueryBuilder) query.filter().get(0);
+        assertEquals("config_id", configIdFilter.fieldName());
+        assertEquals("D1", configIdFilter.value());
+        final TermQueryBuilder urlFilter = (TermQueryBuilder) query.filter().get(1);
+        assertEquals("url", urlFilter.fieldName());
+        assertEquals(url, urlFilter.value());
+    }
+
+    private void assertTokensSaved() {
+        assertEquals(1, crawlState.updates.get());
+    }
+
+    /** The next run has to read the same changes again. */
+    private void assertTokensHeld() {
+        assertEquals(0, crawlState.updates.get());
+    }
+
+    @Test
+    public void test_changedFileWithoutReadersIsRemovedFromTheIndex() {
+        registerHelpers();
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newFile("f1"));
+
+            crawl(client, true, null);
+
+            assertDeleted(URL);
+            assertTrue(stored.isEmpty());
+            assertTrue(failureUrls.isEmpty());
+            assertTokensSaved();
+        }
+    }
+
+    /** The stale document sweep keeps documents that have not expired yet, so a full crawl deletes too. */
+    @Test
+    public void test_fullCrawlRemovesTheDocumentOfAFileWithoutReaders() {
+        registerHelpers();
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newFile("f1"));
+
+            crawl(client, false, null);
+
+            assertDeleted(URL);
+            assertTrue(stored.isEmpty());
+        }
+    }
+
+    @Test
+    public void test_defaultPermissionsKeepTheDocument() {
+        registerHelpers();
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newFile("f1"));
+
+            crawl(client, true, "{role}guest");
+
+            assertTrue(deleteQueries.isEmpty());
+            assertEquals(1, stored.size());
+            assertTokensSaved();
+        }
+    }
+
+    /** A drive ACL that could not be fetched is not an empty one, so default_permissions must not replace it. */
+    @Test
+    public void test_transientDriveAclFailureNeitherDeletesNorForgets() {
+        registerHelpers();
+        final MockDriveTransport transport = new MockDriveTransport();
+        try (FeedClient client = new FeedClient(transport)) {
+            client.queueError(500, "backendError");
+            client.queueError(500, "backendError");
+            client.queueError(500, "backendError");
+            client.add(newFile("f1").setDriveId("D9"));
+            client.add(newFile("f2").setDriveId("D9"));
+
+            crawl(client, true, "{role}guest");
+
+            assertTrue(deleteQueries.isEmpty());
+            assertTrue(stored.isEmpty());
+            assertEquals(2, failureUrls.size());
+            assertEquals("the failure is remembered for the drive", 3, transport.getRequestedUrls().size());
+            assertTokensHeld();
+        }
+    }
+
+    /** A user who is not a domain administrator is refused too, so a refusal does not prove anything. */
+    @Test
+    public void test_refusedDriveAclKeepsTheDocument() {
+        registerHelpers();
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.queueError(403, "insufficientFilePermissions");
+            client.add(newFile("f1").setDriveId("D9"));
+            client.add(newFile("f2").setDriveId("D9"));
+
+            crawl(client, true, null);
+
+            assertTrue(deleteQueries.isEmpty());
+            assertTrue(stored.isEmpty());
+            assertTrue(failureUrls.isEmpty());
+            assertTokensSaved();
+        }
+    }
+
+    @Test
+    public void test_emptyDriveAclRemovesTheDocument() {
+        registerHelpers();
+        final MockDriveTransport transport = new MockDriveTransport();
+        try (FeedClient client = new FeedClient(transport)) {
+            transport.queueJson("{\"permissions\":[]}");
+            client.add(newFile("f1").setDriveId("D9"));
+
+            crawl(client, true, null);
+
+            assertDeleted(URL);
+            assertTokensSaved();
+        }
+    }
+
+    /** The administrator indexed the document; a change that only a user feed reports must not remove it. */
+    @Test
+    public void test_userViewOfASharedDriveFileKeepsTheDocument() {
+        registerHelpers();
+        crawlTarget = GoogleDriveDataStore.TARGET_BOTH;
+        startPageTokens = "{\"drive:D9\":\"T1\",\"user:user@example.com\":\"T1\"}";
+        try (FeedClient client = new FeedClient(new MockDriveTransport());
+                FeedClient userClient = new FeedClient(new MockDriveTransport())) {
+            client.userClient = userClient;
+            userClient.queueError(403, "insufficientFilePermissions");
+            userClient.add(newFile("f1").setDriveId("D9"));
+
+            crawl(client, true, null);
+
+            assertEquals("the ACL was asked for with the user client", 1, userClient.transport.getRequestedUrls().size());
+            assertTrue(deleteQueries.isEmpty());
+            assertTrue(stored.isEmpty());
+            assertTokensSaved();
+        }
+    }
+
+    /** A 403 that Drive did not write, such as one from a proxy, is not a refusal. */
+    @Test
+    public void test_nonJsonForbiddenIsNotARefusal() {
+        registerHelpers();
+        final MockDriveTransport transport = new MockDriveTransport();
+        try (FeedClient client = new FeedClient(transport)) {
+            transport.queue(403, "text/html", "<html>Forbidden</html>");
+            client.add(newFile("f1").setHasAugmentedPermissions(Boolean.TRUE));
+
+            crawl(client, true, null);
+
+            assertTrue(deleteQueries.isEmpty());
+            assertEquals(List.of(URL), failureUrls);
+            assertTokensHeld();
+        }
+    }
+
+    @Test
+    public void test_exhaustedQuotaIsNotARefusal() {
+        registerHelpers();
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.queueError(403, "dailyLimitExceeded");
+            client.add(newFile("f1").setDriveId("D9"));
+
+            crawl(client, true, null);
+
+            assertTrue(deleteQueries.isEmpty());
+            assertEquals(1, failureUrls.size());
+            assertTokensHeld();
+        }
+    }
+
+    @Test
+    public void test_transientFilePermissionFailureNeitherDeletesNorForgets() {
+        registerHelpers();
+        final MockDriveTransport transport = new MockDriveTransport();
+        try (FeedClient client = new FeedClient(transport)) {
+            client.queueError(401, "authError");
+            client.add(newFile("f1").setHasAugmentedPermissions(Boolean.TRUE));
+
+            crawl(client, true, null);
+
+            assertTrue(deleteQueries.isEmpty());
+            assertTrue(stored.isEmpty());
+            assertEquals(List.of(URL), failureUrls);
+            assertTokensHeld();
+        }
+    }
+
+    @Test
+    public void test_refusedFilePermissionsRemoveTheDocument() {
+        registerHelpers();
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.queueError(404, "notFound");
+            client.add(newFile("f1").setHasAugmentedPermissions(Boolean.TRUE));
+
+            crawl(client, true, null);
+
+            assertDeleted(URL);
+            assertTrue(stored.isEmpty());
+            assertEquals(List.of(URL), failureUrls);
+            assertTokensSaved();
+        }
+    }
+
+    @Test
+    public void test_failedDeletionIsReadAgain() {
+        registerHelpers();
+        deleteFailure = new IllegalStateException("search engine is down");
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newFile("f1"));
+
+            crawl(client, true, null);
+
+            assertTokensHeld();
+        }
+    }
+}
