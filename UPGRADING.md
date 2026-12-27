@@ -1,0 +1,24 @@
+Upgrading
+=========
+
+## 15.10.1
+
+### Shared drive documents indexed with `crawl_target=users` or `both`
+
+15.10.0 read shared drive items from the change feeds of users in an incremental crawl, although the full
+listing of a user does not include them. 15.10.1 does not, so the documents indexed that way get no
+further changes from those feeds. The documents 15.10.0 wrote have an expiration date and are removed
+once it passes, so usually you have nothing to do. With `both`, the documents of your domain's shared
+drives are also indexed again by the next run.
+
+You need the steps below only if old documents are never removed, that is, **Delete documents older than
+specified days** in the general settings is `-1`, and you crawl with `incremental=true` and either
+`crawl_target=users`, or `both` with files in shared drives of another organization (only the drives of
+your domain are crawled as shared drives).
+
+1. Set `incremental=false`, and remove a `delete_old_docs=false` line if there is one.
+2. Run the crawl. When it completes, it deletes the documents without an expiration date that it did
+   not write, including those of shared drive files. It also deletes those of a user whose Drive it
+   could not list, so check the log for listing failures.
+3. Set `incremental=true` again and delete the `last_full_walk` line, so that the next run walks
+   everything.

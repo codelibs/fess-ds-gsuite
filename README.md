@@ -16,6 +16,10 @@ See [Maven Repository](https://repo1.maven.org/maven2/org/codelibs/fess/fess-ds-
 1. Download fess-ds-gsuite-X.X.X.jar
 2. Copy fess-ds-gsuite-X.X.X.jar to $FESS\_HOME/app/WEB-INF/lib or /usr/share/fess/app/WEB-INF/lib
 
+## Upgrading
+
+See [UPGRADING.md](UPGRADING.md) for the steps an upgrade may need.
+
 ## Breaking Changes in 15.9
 
 A configuration written for 15.8 or earlier does not carry over unchanged. Read this
@@ -144,6 +148,10 @@ An incremental crawl forces `delete_old_docs=false`, because a run that only see
 documents would otherwise sweep away every document it did not touch. The plugin writes
 `start_page_tokens` and `crawl_signature` back into the parameter field to carry the
 change feed position between runs; leave both to the plugin.
+
+The change feed of a user does not include shared drive items, like the full listing of a user. Changes
+in the shared drives of your domain are read from the feed of each drive (`shared_drives` and `both`);
+`legacy` reads shared drive items from its own feed.
 
 The documents of an incremental configuration have no expiration date, because unchanged files are not
 written again, so "Delete old documents" does not remove them.
