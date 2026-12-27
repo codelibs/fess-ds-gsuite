@@ -319,6 +319,71 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
         }
     }
 
+    /**
+     * The crawl goes on when a request to index documents fails in the middle of it, and the last commit
+     * then succeeds. The documents of the failed request are only read again if the tokens stay.
+     */
+    @Test
+    public void test_storeFiles_failureDuringTheCrawlSavesNoTokens() {
+        final CapturingDataStore dataStore = new CapturingDataStore();
+        final StubClient client = newStubClient();
+        final DataConfig dataConfig = newDataConfig("incremental=true");
+        try {
+            runStoreFiles(dataStore, dataConfig, client, newFailedCallback(dataConfig.getConfigId()));
+
+            assertEquals(0, dataStore.crawlState.updates.get());
+        } finally {
+            client.close();
+        }
+    }
+
+    /**
+     * A job shares one callback among its data configs, and the documents of another one do not matter here.
+     */
+    @Test
+    public void test_storeFiles_failureOfAnotherDataConfigSavesTheTokens() {
+        final CapturingDataStore dataStore = new CapturingDataStore();
+        final StubClient client = newStubClient();
+        try {
+            runStoreFiles(dataStore, newDataConfig("incremental=true"), client, newFailedCallback("D2"));
+
+            assertEquals(1, dataStore.crawlState.updates.get());
+        } finally {
+            client.close();
+        }
+    }
+
+    /** A callback that lost documents of the given data config before the last commit. */
+    private static IndexUpdateCallback newFailedCallback(final String failedConfigId) {
+        final IndexUpdateCallback delegate = newCommitCallback(() -> {});
+        return new IndexUpdateCallback() {
+            @Override
+            public void store(final DataStoreParams paramMap, final Map<String, Object> dataMap) {
+                delegate.store(paramMap, dataMap);
+            }
+
+            @Override
+            public long getDocumentSize() {
+                return delegate.getDocumentSize();
+            }
+
+            @Override
+            public long getExecuteTime() {
+                return delegate.getExecuteTime();
+            }
+
+            @Override
+            public void commit() {
+                delegate.commit();
+            }
+
+            @Override
+            public Throwable getFailure(final String configId) {
+                return failedConfigId.equals(configId) ? new IllegalStateException("bulk request failed") : null;
+            }
+        };
+    }
+
     private static BulkRejectedException newRejection(final boolean engineFailure) {
         return new BulkRejectedException("Rejected documents",
                 List.of(new BulkRejectedException.RejectedDocument("https://drive.google.com/file/d/f1/view", "1", "rejected")),
