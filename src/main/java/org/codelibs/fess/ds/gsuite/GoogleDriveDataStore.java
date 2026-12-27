@@ -702,6 +702,12 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                             + "and the next run reads the same changes again.");
                 }
             }
+            if (!drained) {
+                executorService.shutdownNow();
+                // returning normally would let Fess remove the documents of the cancelled tasks
+                throw new DataStoreException("The crawling tasks did not finish within " + getThreadPoolTimeoutSeconds(paramMap)
+                        + " seconds, so the crawl is incomplete. Increase " + THREAD_POOL_TIMEOUT_SECONDS + " if this happens regularly.");
+            }
         } catch (final InterruptedException e) {
             throw new InterruptedRuntimeException(e);
         } finally {

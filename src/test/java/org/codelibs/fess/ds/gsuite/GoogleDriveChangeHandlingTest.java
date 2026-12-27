@@ -22,6 +22,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import org.codelibs.fess.opensearch.client.BulkRejectedException;
@@ -274,6 +278,35 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
             fail("a failed commit must fail the crawl");
         } catch (final IllegalStateException e) {
             assertSame(failure, e);
+            assertEquals(0, dataStore.crawlState.updates.get());
+        } finally {
+            client.close();
+        }
+    }
+
+    /**
+     * Workers still running at the timeout are cancelled, so their documents are missing and the crawl has to fail.
+     */
+    @Test
+    public void test_storeFiles_workersNotFinishedInTimeFailsTheCrawlAndSavesNoTokens() {
+        final CapturingDataStore dataStore = new CapturingDataStore() {
+            @Override
+            protected ExecutorService newFixedThreadPool(final int nThreads) {
+                return new ThreadPoolExecutor(nThreads, nThreads, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(nThreads),
+                        new ThreadPoolExecutor.CallerRunsPolicy()) {
+                    @Override
+                    public boolean awaitTermination(final long timeout, final TimeUnit unit) {
+                        return false;
+                    }
+                };
+            }
+        };
+        final StubClient client = newStubClient();
+        try {
+            runStoreFiles(dataStore, newDataConfig("incremental=true"), client);
+            fail("an unfinished crawl must fail");
+        } catch (final DataStoreException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("did not finish"));
             assertEquals(0, dataStore.crawlState.updates.get());
         } finally {
             client.close();

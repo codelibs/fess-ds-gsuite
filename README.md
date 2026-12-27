@@ -133,7 +133,7 @@ up, and a changed restriction applies to search results only after the next full
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `number_of_threads` | `1` | Parallel file processing threads |
-| `thread_pool_timeout_seconds` | `60` | Shutdown wait of the thread pool, in seconds |
+| `thread_pool_timeout_seconds` | `60` | Shutdown wait of the thread pool, in seconds. The crawl fails if it expires |
 | `page_size` | `1000` | Page size of `files.list` and `changes.list`, capped at 1000 |
 | `permission_page_size` | `100` | Page size of `permissions.list` and `drives.list`, capped at 100 |
 | `max_size` | `10000000` | Maximum file size to index, in bytes |
