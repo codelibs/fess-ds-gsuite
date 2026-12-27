@@ -17,10 +17,13 @@ package org.codelibs.fess.ds.gsuite;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.codelibs.fess.entity.DataStoreParams;
+import org.codelibs.fess.exception.DataStoreException;
 import org.codelibs.fess.helper.PermissionHelper;
 import org.codelibs.fess.helper.SystemHelper;
 import org.codelibs.fess.mylasta.direction.FessConfig;
@@ -28,6 +31,10 @@ import org.codelibs.fess.util.ComponentUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 
+import com.google.api.client.googleapis.json.GoogleJsonError;
+import com.google.api.client.googleapis.json.GoogleJsonResponseException;
+import com.google.api.client.http.HttpHeaders;
+import com.google.api.client.http.HttpResponseException;
 import com.google.api.services.drive.model.File;
 import com.google.api.services.drive.model.Permission;
 import com.google.api.services.drive.model.User;
@@ -202,6 +209,21 @@ public class DrivePermissionResolverTest extends UnitDsTestCase {
         /** The permissions returned for a file ID. */
         private final List<Permission> filePermissions;
 
+        /** The folders answered by getFolder, keyed by ID. An unknown ID is a direct child of the drive D1. */
+        private final Map<String, File> folders = new HashMap<>();
+
+        /** The failures thrown by getFolder, keyed by ID. */
+        private final Map<String, DataStoreException> folderFailures = new HashMap<>();
+
+        /** The IDs passed to getFolder. */
+        private final List<String> folderCalls = new ArrayList<>();
+
+        /** The permissions returned for a particular ID, taking precedence over the two lists above. */
+        private final Map<String, List<Permission>> permissionsById = new HashMap<>();
+
+        /** The failures thrown by listPermissions, keyed by ID. */
+        private final Map<String, DataStoreException> permissionFailures = new HashMap<>();
+
         RecordingResolver(final DataStoreParams params, final List<Permission> drivePermissions, final List<Permission> filePermissions) {
             super(null, params);
             this.drivePermissions = drivePermissions;
@@ -212,7 +234,27 @@ public class DrivePermissionResolverTest extends UnitDsTestCase {
         protected List<Permission> listPermissions(final String id, final boolean useDomainAdminAccess) {
             calls.add(id + ":" + useDomainAdminAccess);
             count.incrementAndGet();
+            if (permissionFailures.containsKey(id)) {
+                throw permissionFailures.get(id);
+            }
+            if (permissionsById.containsKey(id)) {
+                return permissionsById.get(id);
+            }
             return useDomainAdminAccess ? drivePermissions : filePermissions;
+        }
+
+        @Override
+        protected File getFolder(final String id) {
+            folderCalls.add(id);
+            if (folderFailures.containsKey(id)) {
+                throw folderFailures.get(id);
+            }
+            final File folder = folders.get(id);
+            return folder != null ? folder : new File().setId(id).setParents(List.of("D1"));
+        }
+
+        private void folder(final String id, final String parent, final boolean restricted) {
+            folders.put(id, new File().setId(id).setParents(List.of(parent)).setInheritedPermissionsDisabled(restricted));
         }
     }
 
@@ -239,8 +281,8 @@ public class DrivePermissionResolverTest extends UnitDsTestCase {
         final RecordingResolver resolver = new RecordingResolver(new DataStoreParams(),
                 Arrays.asList(new Permission().setType("group").setEmailAddress("team@example.com")),
                 Arrays.asList(new Permission().setType("user").setEmailAddress("file@example.com")));
-        final File first = new File().setId("F1").setDriveId("D1");
-        final File second = new File().setId("F2").setDriveId("D1");
+        final File first = new File().setId("F1").setDriveId("D1").setParents(List.of("D1"));
+        final File second = new File().setId("F2").setDriveId("D1").setParents(List.of("D1"));
 
         final List<String> firstRoles = resolver.resolve(first);
         final List<String> secondRoles = resolver.resolve(second);
@@ -257,7 +299,7 @@ public class DrivePermissionResolverTest extends UnitDsTestCase {
         final RecordingResolver resolver = new RecordingResolver(new DataStoreParams(),
                 Arrays.asList(new Permission().setType("group").setEmailAddress("team@example.com")),
                 Arrays.asList(new Permission().setType("user").setEmailAddress("file@example.com")));
-        final File file = new File().setId("F1").setDriveId("D1").setHasAugmentedPermissions(Boolean.TRUE);
+        final File file = new File().setId("F1").setDriveId("D1").setParents(List.of("D1")).setHasAugmentedPermissions(Boolean.TRUE);
 
         final List<String> roles = resolver.resolve(file);
 
@@ -292,5 +334,168 @@ public class DrivePermissionResolverTest extends UnitDsTestCase {
 
         assertEquals(1, roles.size());
         assertEquals("1a@example.com", roles.get(0));
+    }
+
+    private static Permission user(final String email) {
+        return new Permission().setType("user").setEmailAddress(email);
+    }
+
+    private static Permission detailed(final String email, final boolean inherited) {
+        return user(email).setPermissionDetails(List.of(new Permission.PermissionDetails().setInherited(inherited)));
+    }
+
+    private static File sharedFile(final String id, final String parent) {
+        return new File().setId(id).setDriveId("D1").setParents(List.of(parent)).setMimeType("text/plain");
+    }
+
+    /** A resolver over D1/top/locked(restricted)/sub. */
+    private static RecordingResolver restrictedTree() {
+        final RecordingResolver resolver =
+                new RecordingResolver(new DataStoreParams(), List.of(user("drive@example.com")), new ArrayList<>());
+        resolver.folder("top", "D1", false);
+        resolver.folder("locked", "top", true);
+        resolver.folder("sub", "locked", false);
+        resolver.permissionsById.put("locked", List.of(user("locked@example.com"), user("drive@example.com").setView("metadata")));
+        return resolver;
+    }
+
+    private static DataStoreException apiFailure(final int status) {
+        final GoogleJsonError details = new GoogleJsonError();
+        return new DataStoreException("failed",
+                new GoogleJsonResponseException(new HttpResponseException.Builder(status, "error", new HttpHeaders()), details));
+    }
+
+    private DataStoreException resolveFailure(final RecordingResolver resolver, final File file) {
+        try {
+            resolver.resolve(file);
+        } catch (final DataStoreException e) {
+            return e;
+        }
+        fail("a DataStoreException is expected");
+        return null;
+    }
+
+    @Test
+    public void test_toRole_permissionOfAViewIsExcluded() {
+        final DrivePermissionResolver resolver = newResolver(new DataStoreParams());
+        assertNull(resolver.toRole(user("a@example.com").setView("metadata")));
+        assertNull(resolver.toRole(user("a@example.com").setView("published")));
+    }
+
+    @Test
+    public void test_resolve_ignoresViewPermissionsInEveryTier() {
+        final Permission metadata = user("meta@example.com").setView("metadata");
+        final RecordingResolver resolver = new RecordingResolver(new DataStoreParams(), List.of(metadata), List.of(metadata));
+
+        assertTrue(resolver.resolve(new File().setId("F1").setPermissions(List.of(metadata))).isEmpty());
+        assertTrue(resolver.resolve(sharedFile("F2", "D1").setHasAugmentedPermissions(Boolean.TRUE)).isEmpty());
+    }
+
+    @Test
+    public void test_resolve_takesTheRolesOfTheRestrictedAncestorInsteadOfTheDrive() {
+        final RecordingResolver resolver = restrictedTree();
+
+        assertEquals(List.of("1locked@example.com"), resolver.resolve(sharedFile("F1", "sub")));
+        assertEquals(List.of("1locked@example.com"), resolver.resolve(sharedFile("F2", "sub")));
+        assertEquals(List.of("1locked@example.com"), resolver.resolve(sharedFile("F3", "locked")));
+
+        assertEquals(List.of("sub", "locked"), resolver.folderCalls);
+        assertEquals(List.of("locked:false"), resolver.calls);
+    }
+
+    @Test
+    public void test_resolve_takesTheNearestRestrictedAncestor() {
+        final RecordingResolver resolver = restrictedTree();
+        resolver.folder("inner", "sub", true);
+        resolver.permissionsById.put("inner", List.of(user("inner@example.com")));
+
+        assertEquals(List.of("1inner@example.com"), resolver.resolve(sharedFile("F1", "inner")));
+    }
+
+    @Test
+    public void test_resolve_walksUpToTheDriveOnlyOnce() {
+        final RecordingResolver resolver = restrictedTree();
+        resolver.folder("open", "top", false);
+
+        assertEquals(List.of("1drive@example.com"), resolver.resolve(sharedFile("F1", "open")));
+        assertEquals(List.of("1drive@example.com"), resolver.resolve(sharedFile("F2", "open")));
+
+        assertEquals(List.of("open", "top"), resolver.folderCalls);
+        assertEquals(List.of("D1:true"), resolver.calls);
+    }
+
+    @Test
+    public void test_resolve_aRestrictedFolderUsesItsOwnPermissions() {
+        final RecordingResolver resolver = restrictedTree();
+        final File folder = sharedFile("locked", "top").setMimeType("application/vnd.google-apps.folder");
+
+        assertEquals(List.of("1locked@example.com"), resolver.resolve(folder));
+    }
+
+    @Test
+    public void test_resolve_keepsOnlyDirectAugmentedPermissionsUnderARestrictedFolder() {
+        final RecordingResolver resolver = restrictedTree();
+        resolver.permissionsById.put("F1",
+                List.of(detailed("direct@example.com", false), detailed("inherited@example.com", true), user("unknown@example.com")));
+
+        final List<String> roles = resolver.resolve(sharedFile("F1", "sub").setHasAugmentedPermissions(Boolean.TRUE));
+
+        assertEquals(List.of("1locked@example.com", "1direct@example.com"), roles);
+    }
+
+    @Test
+    public void test_resolve_fetchesTheParentsOfAFileThatCarriesNone() {
+        final RecordingResolver resolver = restrictedTree();
+        resolver.folder("F1", "sub", false);
+
+        assertEquals(List.of("1locked@example.com"), resolver.resolve(new File().setId("F1").setDriveId("D1")));
+    }
+
+    @Test
+    public void test_resolve_neverUsesTheDriveAclWhenAnAncestorCannotBeRead() {
+        final RecordingResolver resolver = restrictedTree();
+        resolver.folderFailures.put("top", apiFailure(500));
+        resolver.folder("open", "top", false);
+
+        final DataStoreException first = resolveFailure(resolver, sharedFile("F1", "open"));
+        final DataStoreException second = resolveFailure(resolver, sharedFile("F2", "open"));
+
+        assertSame(first, second);
+        assertEquals(List.of("open", "top"), resolver.folderCalls);
+        assertTrue(resolver.calls.isEmpty());
+    }
+
+    @Test
+    public void test_resolve_neverUsesTheDriveAclWhenTheFolderPermissionsCannotBeRead() {
+        final RecordingResolver resolver = restrictedTree();
+        resolver.permissionFailures.put("locked", apiFailure(404));
+
+        final DataStoreException first = resolveFailure(resolver, sharedFile("F1", "sub"));
+        final DataStoreException second = resolveFailure(resolver, sharedFile("F2", "sub"));
+
+        assertSame(first, second);
+        assertEquals(List.of("locked:false"), resolver.calls);
+    }
+
+    @Test
+    public void test_resolve_addsNoDriveRolesWhenAParentIsNotVisible() {
+        final RecordingResolver resolver = restrictedTree();
+        resolver.folders.put("hidden", new File().setId("hidden"));
+        resolver.permissionsById.put("F1", List.of(detailed("direct@example.com", false), detailed("inherited@example.com", true)));
+
+        assertEquals(List.of("1direct@example.com"), resolver.resolve(sharedFile("F1", "hidden").setHasAugmentedPermissions(Boolean.TRUE)));
+        assertTrue(resolver.resolve(sharedFile("F2", "hidden")).isEmpty());
+        assertEquals(List.of("F1:false"), resolver.calls);
+    }
+
+    @Test
+    public void test_resolve_stopsAtTheDepthLimit() {
+        final RecordingResolver resolver = restrictedTree();
+        resolver.folder("a", "b", false);
+        resolver.folder("b", "a", false);
+
+        final DataStoreException e = resolveFailure(resolver, sharedFile("F1", "a"));
+
+        assertTrue(resolver.calls.isEmpty());
     }
 }

@@ -1,6 +1,23 @@
 Upgrading
 =========
 
+## 15.10.2
+
+### Shared drive folders with limited access
+
+Earlier versions gave the files under a folder with limited access the roles of the whole shared drive, so
+every drive member could find them. A shared drive item for which Drive shows no parent folder, for example
+one shared with a non-member, no longer gets the roles of the drive: only its direct permissions, or else
+`default_permissions`. A custom `fields` with `permissions(...)` needs `view` inside it. Run a full crawl
+after upgrading to replace those roles. If `incremental=true` and `full_walk_interval_hours` is `0`, delete
+the `last_full_walk` line once.
+
+The crawl now skips an item when no role is left for it or a folder above it cannot be read, and does not
+rewrite the document indexed earlier. A crawl with `incremental=false` deletes that document when it
+completes, unless you set `delete_old_docs=false`. The documents of an incremental configuration stay: run
+it once with `incremental=false` (remove a `delete_old_docs=false` line if there is one), then set
+`incremental=true` again and delete the `last_full_walk` line.
+
 ## 15.10.1
 
 ### Shared drive documents indexed with `crawl_target=users` or `both`
