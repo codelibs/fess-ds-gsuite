@@ -293,6 +293,12 @@ public class GSuiteClient implements AutoCloseable {
     protected BiConsumer<String, Exception> failureHandler =
             (target, e) -> logger.warn("Failed to access {}. Skipping it and continuing the crawl.", target, e);
 
+    /**
+     * Whether {@link #getChanges} reports shared drive items. A client made by {@link #forUser} does
+     * not, so that the change feed of a user covers what the full listing of that user covers.
+     */
+    protected boolean sharedDriveChanges = true;
+
     /** The name of the application. */
     protected String applicationName = "Fess DataStore";
 
@@ -953,7 +959,7 @@ public class GSuiteClient implements AutoCloseable {
                             .setPageSize(Integer.valueOf(pageSize))
                             .setIncludeRemoved(Boolean.TRUE)
                             .setIncludeCorpusRemovals(Boolean.TRUE)
-                            .setIncludeItemsFromAllDrives(Boolean.TRUE)
+                            .setIncludeItemsFromAllDrives(Boolean.valueOf(sharedDriveChanges))
                             .setSupportsAllDrives(Boolean.TRUE)
                             .setFields(buildChangeFields());
                     if (StringUtil.isNotBlank(driveId)) {
@@ -1074,6 +1080,9 @@ public class GSuiteClient implements AutoCloseable {
      * binds a request to a particular user is shared, so several per-user clients can be alive at
      * once without interfering. This client is left untouched, including its own impersonation.
      * <p>
+     * The returned client leaves shared drive items out of {@link #getChanges}: what one user may see
+     * of them is not their ACL, and they are crawled as shared drives.
+     * <p>
      * Only {@link #httpTransport} is shared, as a connection factory carrying no per-user state, and
      * {@link #failureHandler}, so that a failure hit while listing that user's Drive is reported
      * through the same channel as one hit by this client. The returned client therefore does not own
@@ -1091,6 +1100,7 @@ public class GSuiteClient implements AutoCloseable {
         final GSuiteClient client = new GSuiteClient(userParams, httpTransport);
         client.setApplicationName(applicationName);
         client.setFailureHandler(failureHandler);
+        client.sharedDriveChanges = false;
         return client;
     }
 
