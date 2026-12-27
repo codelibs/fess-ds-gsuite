@@ -170,7 +170,10 @@ public class GSuiteClient implements AutoCloseable {
 
     /** The field projection used by permissions.list. */
     protected static final String PERMISSION_FIELDS =
-            "nextPageToken,permissions(id,type,role,emailAddress,domain,deleted,allowFileDiscovery,permissionDetails)";
+            "nextPageToken,permissions(id,type,role,emailAddress,domain,deleted,allowFileDiscovery,permissionDetails,view)";
+
+    /** The field projection of the files.get that walks the folders above an item. */
+    protected static final String FOLDER_FIELDS = "id,parents,inheritedPermissionsDisabled";
 
     /** The maximum page size accepted by drives.list. The API caps this at 100, unlike files.list. */
     protected static final int DRIVE_PAGE_SIZE_LIMIT = 100;
@@ -746,6 +749,23 @@ public class GSuiteClient implements AutoCloseable {
             throw new DataStoreException("Failed to access permissions of " + fileId + ".", e);
         }
         return permissionList;
+    }
+
+    /**
+     * Returns the parents of an item and whether its access is limited, that is whether it stops
+     * inheriting the permissions of the folders above it.
+     *
+     * @param id The file ID or the folder ID.
+     * @return A file carrying {@code id}, {@code parents} and {@code inheritedPermissionsDisabled}.
+     * @throws DataStoreException if the request failed.
+     */
+    public File getFolder(final String id) {
+        try {
+            return executeWithRetry(describeTarget("files.get(" + id + ")"),
+                    () -> newFileGetRequest(id).setFields(FOLDER_FIELDS).execute());
+        } catch (final IOException e) {
+            throw new DataStoreException("Failed to get the parents of " + id + ".", e);
+        }
     }
 
     /**

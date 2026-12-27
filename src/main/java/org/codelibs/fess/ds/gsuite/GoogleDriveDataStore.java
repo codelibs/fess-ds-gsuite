@@ -327,7 +327,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             + "webContentLink,exportLinks,createdTime,modifiedTime,modifiedByMe,modifiedByMeTime,viewedByMe,viewedByMeTime,"
             + "trashed,explicitlyTrashed,trashedTime,trashingUser(emailAddress,displayName),parents,folderColorRgb,"
             + "owners(emailAddress,displayName),ownedByMe,lastModifyingUser(emailAddress,displayName),shared,driveId,teamDriveId,"
-            + "permissions(id,type,role,emailAddress,domain,deleted,allowFileDiscovery,permissionDetails),permissionIds,"
+            + "permissions(id,type,role,emailAddress,domain,deleted,allowFileDiscovery,permissionDetails,view),permissionIds,"
             + "hasAugmentedPermissions,capabilities,quotaBytesUsed,version,writersCanShare,viewersCanCopyContent,"
             + "copyRequiresWriterPermission,isAppAuthorized,appProperties,contentHints,imageMediaMetadata,videoMediaMetadata";
 

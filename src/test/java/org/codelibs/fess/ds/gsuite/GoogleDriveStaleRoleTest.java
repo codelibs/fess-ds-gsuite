@@ -406,8 +406,8 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             client.queueError(500, "backendError");
             client.queueError(500, "backendError");
             client.queueError(500, "backendError");
-            client.add(newFile("f1").setDriveId("D9"));
-            client.add(newFile("f2").setDriveId("D9"));
+            client.add(newFile("f1").setDriveId("D9").setParents(List.of("D9")));
+            client.add(newFile("f2").setDriveId("D9").setParents(List.of("D9")));
 
             crawl(client, true, "{role}guest");
 
@@ -425,8 +425,8 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         registerHelpers();
         try (FeedClient client = new FeedClient(new MockDriveTransport())) {
             client.queueError(403, "insufficientFilePermissions");
-            client.add(newFile("f1").setDriveId("D9"));
-            client.add(newFile("f2").setDriveId("D9"));
+            client.add(newFile("f1").setDriveId("D9").setParents(List.of("D9")));
+            client.add(newFile("f2").setDriveId("D9").setParents(List.of("D9")));
 
             crawl(client, true, null);
 
@@ -443,7 +443,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         final MockDriveTransport transport = new MockDriveTransport();
         try (FeedClient client = new FeedClient(transport)) {
             transport.queueJson("{\"permissions\":[]}");
-            client.add(newFile("f1").setDriveId("D9"));
+            client.add(newFile("f1").setDriveId("D9").setParents(List.of("D9")));
 
             crawl(client, true, null);
 
@@ -462,7 +462,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
                 FeedClient userClient = new FeedClient(new MockDriveTransport())) {
             client.userClient = userClient;
             userClient.queueError(403, "insufficientFilePermissions");
-            userClient.add(newFile("f1").setDriveId("D9"));
+            userClient.add(newFile("f1").setDriveId("D9").setParents(List.of("D9")));
 
             crawl(client, true, null);
 
@@ -495,7 +495,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         registerHelpers();
         try (FeedClient client = new FeedClient(new MockDriveTransport())) {
             client.queueError(403, "dailyLimitExceeded");
-            client.add(newFile("f1").setDriveId("D9"));
+            client.add(newFile("f1").setDriveId("D9").setParents(List.of("D9")));
 
             crawl(client, true, null);
 
@@ -549,5 +549,110 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             assertTokensHeld();
         }
+    }
+
+    /** D9/locked is a restricted folder, and its parents cannot be read. */
+    @Test
+    public void test_transientFolderFailureNeitherIndexesNorForgets() {
+        for (final boolean incremental : new boolean[] { true, false }) {
+            registerHelpers();
+            resetRecords();
+            final MockDriveTransport transport = new MockDriveTransport();
+            try (FeedClient client = new FeedClient(transport)) {
+                client.queueError(500, "backendError");
+                client.queueError(500, "backendError");
+                client.queueError(500, "backendError");
+                client.add(newFile("f1").setDriveId("D9").setParents(List.of("locked")));
+                client.add(newFile("f2").setDriveId("D9").setParents(List.of("locked")));
+
+                crawl(client, incremental, "{role}guest");
+
+                assertTrue(deleteQueries.isEmpty());
+                assertTrue(stored.isEmpty());
+                assertEquals(2, failureUrls.size());
+                assertEquals("neither a retry per file nor the drive ACL", 3, transport.getRequestedUrls().size());
+                if (incremental) {
+                    assertTokensHeld();
+                }
+            }
+        }
+    }
+
+    /** The document indexed earlier may carry the roles of the whole drive. */
+    @Test
+    public void test_refusedFolderPermissionsRemoveTheDocument() {
+        for (final boolean incremental : new boolean[] { true, false }) {
+            registerHelpers();
+            resetRecords();
+            final MockDriveTransport transport = new MockDriveTransport();
+            try (FeedClient client = new FeedClient(transport)) {
+                transport.queueJson("{\"id\":\"locked\",\"parents\":[\"D9\"],\"inheritedPermissionsDisabled\":true}");
+                client.queueError(403, "insufficientFilePermissions");
+                client.add(newFile("f1").setDriveId("D9").setParents(List.of("locked")));
+
+                crawl(client, incremental, "{role}guest");
+
+                assertDeleted(URL);
+                assertTrue(stored.isEmpty());
+                if (incremental) {
+                    assertTokensSaved();
+                }
+            }
+        }
+    }
+
+    /** A file shared with someone who is not a member of the drive: Drive shows it no parent. */
+    @Test
+    public void test_invisibleParentLeavesTheFileToDefaultPermissions() {
+        for (final boolean incremental : new boolean[] { true, false }) {
+            registerHelpers();
+            resetRecords();
+            final MockDriveTransport transport = new MockDriveTransport();
+            try (FeedClient client = new FeedClient(transport)) {
+                transport.queueJson("{\"id\":\"f1\"}");
+                client.add(newFile("f1").setDriveId("D9"));
+
+                crawl(client, incremental, "{role}guest");
+
+                assertTrue(deleteQueries.isEmpty());
+                assertEquals(1, stored.size());
+                assertTrue(failureUrls.isEmpty());
+                if (incremental) {
+                    assertTokensSaved();
+                }
+            }
+        }
+    }
+
+    /** The drive ACL refused for another file says nothing about this one, whose document may carry that ACL. */
+    @Test
+    public void test_invisibleParentWithoutDefaultPermissionsRemovesTheDocument() {
+        for (final boolean incremental : new boolean[] { true, false }) {
+            registerHelpers();
+            resetRecords();
+            final MockDriveTransport transport = new MockDriveTransport();
+            try (FeedClient client = new FeedClient(transport)) {
+                client.queueError(403, "insufficientFilePermissions");
+                transport.queueJson("{\"id\":\"f1\"}");
+                client.add(newFile("f2").setDriveId("D9").setParents(List.of("D9")));
+                client.add(newFile("f1").setDriveId("D9"));
+
+                crawl(client, incremental, null);
+
+                assertDeleted(URL);
+                assertTrue(stored.isEmpty());
+                assertTrue(failureUrls.isEmpty());
+                if (incremental) {
+                    assertTokensSaved();
+                }
+            }
+        }
+    }
+
+    private void resetRecords() {
+        deleteQueries.clear();
+        stored.clear();
+        failureUrls.clear();
+        crawlState = null;
     }
 }
