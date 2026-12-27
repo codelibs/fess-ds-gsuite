@@ -26,6 +26,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codelibs.core.lang.StringUtil;
 import org.codelibs.fess.entity.DataStoreParams;
+import org.codelibs.fess.exception.DataStoreException;
 import org.codelibs.fess.util.ComponentUtil;
 
 import com.google.api.services.drive.model.File;
@@ -61,7 +62,13 @@ public class DrivePermissionResolver {
     /** Permission type granted to anyone on the internet. */
     protected static final String TYPE_ANYONE = "anyone";
 
-    /** The client used to call permissions.list. */
+    /** The mime type of a folder. */
+    protected static final String FOLDER_MIMETYPE = "application/vnd.google-apps.folder";
+
+    /** The number of folders walked above an item, which is the nesting limit of Drive. */
+    protected static final int MAX_FOLDER_DEPTH = 100;
+
+    /** The client used to call permissions.list and files.get. */
     protected final GSuiteClient client;
 
     /** The role format applied to a {@code type=domain} permission. */
@@ -69,6 +76,18 @@ public class DrivePermissionResolver {
 
     /** Roles of a shared drive, keyed by drive ID. permissions.list runs once per drive. */
     protected final Map<String, List<String>> driveRoleCache = new ConcurrentHashMap<>();
+
+    /** The parents and the limited access flag of a folder, keyed by folder ID. */
+    protected final Map<String, File> folderCache = new ConcurrentHashMap<>();
+
+    /** Roles of a folder with limited access, keyed by folder ID. */
+    protected final Map<String, List<String>> folderRoleCache = new ConcurrentHashMap<>();
+
+    /** The folders that could not be read, keyed by folder ID. */
+    protected final Map<String, DataStoreException> folderFailureCache = new ConcurrentHashMap<>();
+
+    /** The folders whose permissions could not be fetched, keyed by folder ID. */
+    protected final Map<String, DataStoreException> folderRoleFailureCache = new ConcurrentHashMap<>();
 
     /**
      * Constructs a resolver bound to a single client.
@@ -86,21 +105,29 @@ public class DrivePermissionResolver {
     /**
      * Resolves every Fess search role that must be attached to the given file.
      * <p>
-     * Three tiers, in order, so that the number of extra API calls stays proportional to the number
-     * of shared drives rather than to the number of files:
+     * Three tiers, in order:
      * </p>
      * <ol>
      * <li>the inline {@code permissions} of files.list, costing nothing extra;</li>
      * <li>for an item of a shared drive whose inline permissions are absent (the Drive API does not
-     * populate them there), the ACL of the shared drive itself, fetched once per drive with
-     * {@code useDomainAdminAccess=true} and cached;</li>
+     * populate them there), the permissions of the nearest folder with limited access, the item
+     * itself included, and without such a folder the ACL of the shared drive, fetched with
+     * {@code useDomainAdminAccess=true}. Both are cached;</li>
      * <li>for an item whose {@code hasAugmentedPermissions} is true, its own permissions, fetched
      * without {@code useDomainAdminAccess} because that flag is only honoured for shared drive
-     * IDs.</li>
+     * IDs. Under a folder with limited access only the direct ones count.</li>
      * </ol>
+     * <p>
+     * A permission of a view, such as {@code view=metadata}, never becomes a role. When Drive shows no
+     * parent for the item or a folder above it, a folder with limited access cannot be ruled out, so
+     * the second tier adds nothing and only the direct permissions count in the third.
+     * </p>
      *
      * @param file The file.
      * @return The distinct search roles. Never null, but possibly empty.
+     * @throws DataStoreException if the permissions of the file or of a folder above it, or such a
+     *             folder itself, could not be fetched. A failed fetch for a shared drive is not thrown, see
+     *             {@link #getDriveRoles(String)}.
      */
     public List<String> resolve(final File file) {
         final Set<String> roles = new LinkedHashSet<>();
@@ -109,19 +136,141 @@ public class DrivePermissionResolver {
                 addRole(roles, toRole(owner));
             }
         }
+        // only the direct permissions count when the drive ACL may not apply to the item
+        boolean directOnly = false;
         final List<Permission> inlinePermissions = file.getPermissions();
         if (inlinePermissions != null && !inlinePermissions.isEmpty()) {
             addPermissionRoles(roles, inlinePermissions);
         } else {
             final String driveId = file.getDriveId();
             if (StringUtil.isNotBlank(driveId)) {
-                roles.addAll(getDriveRoles(driveId));
+                try {
+                    final String restrictedId = findRestrictedFolder(file);
+                    directOnly = restrictedId != null;
+                    roles.addAll(directOnly ? getFolderRoles(restrictedId) : getDriveRoles(driveId));
+                } catch (final ParentNotVisibleException e) {
+                    // e.g. shared with someone who is not a member of the drive: what it inherits is unknown
+                    directOnly = true;
+                    if (logger.isDebugEnabled()) {
+                        logger.debug(e.getMessage());
+                    }
+                }
             }
         }
         if (Boolean.TRUE.equals(file.getHasAugmentedPermissions()) && StringUtil.isNotBlank(file.getId())) {
-            addPermissionRoles(roles, listPermissions(file.getId(), false));
+            final List<Permission> permissions = listPermissions(file.getId(), false);
+            addPermissionRoles(roles, directOnly ? permissions.stream().filter(this::isDirect).toList() : permissions);
         }
         return new ArrayList<>(roles);
+    }
+
+    /**
+     * Returns the nearest folder with limited access of a shared drive item: the item itself when it
+     * is such a folder, or else the closest one above it.
+     *
+     * @param file An item of a shared drive.
+     * @return The folder ID, or null when the walk reached the shared drive without finding one.
+     * @throws DataStoreException if the walk could not be completed.
+     */
+    protected String findRestrictedFolder(final File file) {
+        final String driveId = file.getDriveId();
+        String id;
+        if (FOLDER_MIMETYPE.equals(file.getMimeType())) {
+            id = file.getId();
+        } else {
+            List<String> parents = file.getParents();
+            if (parents == null || parents.isEmpty()) {
+                // a user-defined "fields" projection may not ask for them
+                parents = getCachedFolder(file.getId()).getParents();
+            }
+            id = getParentId(file.getId(), parents);
+        }
+        for (int depth = 0; !driveId.equals(id); depth++) {
+            if (depth >= MAX_FOLDER_DEPTH) {
+                throw new DataStoreException("Too many folders above " + file.getId() + " in the shared drive " + driveId + ".");
+            }
+            final File folder = getCachedFolder(id);
+            if (Boolean.TRUE.equals(folder.getInheritedPermissionsDisabled())) {
+                return id;
+            }
+            id = getParentId(id, folder.getParents());
+        }
+        return null;
+    }
+
+    /**
+     * Returns the parent of an item of a shared drive, which has exactly one.
+     *
+     * @param id The item ID.
+     * @param parents The parents Drive reported.
+     * @return The parent ID.
+     * @throws ParentNotVisibleException if Drive reported none, so that the folders above are unknown.
+     */
+    protected String getParentId(final String id, final List<String> parents) {
+        if (parents == null || parents.isEmpty()) {
+            throw new ParentNotVisibleException("The parent of " + id + " is not visible.");
+        }
+        return parents.get(0);
+    }
+
+    /**
+     * Returns a folder, or a file whose parents are unknown, calling files.get at most once per ID,
+     * failures included.
+     *
+     * @param folderId The folder ID.
+     * @return The folder.
+     * @throws DataStoreException if the folder could not be read.
+     */
+    protected File getCachedFolder(final String folderId) {
+        return folderCache.computeIfAbsent(folderId, id -> {
+            final DataStoreException failure = folderFailureCache.get(id);
+            if (failure != null) {
+                throw failure;
+            }
+            try {
+                return getFolder(id);
+            } catch (final DataStoreException e) {
+                folderFailureCache.put(id, e);
+                throw e;
+            }
+        });
+    }
+
+    /**
+     * Returns the roles of a folder with limited access, calling permissions.list at most once per
+     * folder ID, failures included. Unlike {@link #getDriveRoles(String)} a failure is thrown: the
+     * ACL of the shared drive is wider than that of the folder and must not stand in for it.
+     *
+     * @param folderId The folder ID.
+     * @return The roles of the folder. Never null, but possibly empty.
+     * @throws DataStoreException if the permissions could not be fetched.
+     */
+    protected List<String> getFolderRoles(final String folderId) {
+        return folderRoleCache.computeIfAbsent(folderId, id -> {
+            final DataStoreException failure = folderRoleFailureCache.get(id);
+            if (failure != null) {
+                throw failure;
+            }
+            final Set<String> roles = new LinkedHashSet<>();
+            try {
+                addPermissionRoles(roles, listPermissions(id, false));
+            } catch (final DataStoreException e) {
+                folderRoleFailureCache.put(id, e);
+                throw e;
+            }
+            return new ArrayList<>(roles);
+        });
+    }
+
+    /**
+     * Returns whether a permission was given on the item itself.
+     *
+     * @param permission A permission of an item of a shared drive.
+     * @return true when one of its details is not inherited.
+     */
+    protected boolean isDirect(final Permission permission) {
+        return permission.getPermissionDetails() != null
+                && permission.getPermissionDetails().stream().anyMatch(detail -> Boolean.FALSE.equals(detail.getInherited()));
     }
 
     /**
@@ -177,7 +326,7 @@ public class DrivePermissionResolver {
     /**
      * Converts a single Drive permission into a Fess search role.
      * <p>
-     * Returns null when the permission grants nothing indexable: it was deleted, it is a
+     * Returns null when the permission grants nothing indexable: it belongs to a view, it was deleted, it is a
      * {@code domain} or {@code anyone} permission with {@code allowFileDiscovery=false} (link-only
      * sharing, which is not discoverable in Drive itself either), it carries no principal value, or
      * its type is not one Fess can express.
@@ -188,6 +337,10 @@ public class DrivePermissionResolver {
      */
     public String toRole(final Permission permission) {
         if (permission == null) {
+            return null;
+        }
+        // e.g. view=metadata, which shows a folder with limited access but not its content
+        if (StringUtil.isNotBlank(permission.getView())) {
             return null;
         }
         if (Boolean.TRUE.equals(permission.getDeleted())) {
@@ -268,5 +421,30 @@ public class DrivePermissionResolver {
      */
     protected List<Permission> listPermissions(final String id, final boolean useDomainAdminAccess) {
         return client.getPermissions(id, useDomainAdminAccess);
+    }
+
+    /**
+     * Calls files.get through the bound client. Exists as an override point for tests.
+     *
+     * @param id The file ID or the folder ID.
+     * @return The file with its parents and limited access flag.
+     */
+    protected File getFolder(final String id) {
+        return client.getFolder(id);
+    }
+
+    /** Thrown when Drive does not show the parent of an item of a shared drive to this client. */
+    protected static class ParentNotVisibleException extends DataStoreException {
+
+        private static final long serialVersionUID = 1L;
+
+        /**
+         * Constructs a new ParentNotVisibleException.
+         *
+         * @param message The detail message.
+         */
+        protected ParentNotVisibleException(final String message) {
+            super(message);
+        }
     }
 }
