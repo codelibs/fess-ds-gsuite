@@ -3,6 +3,14 @@ Upgrading
 
 ## 15.11
 
+### Shared drive folders with limited access
+
+Earlier versions gave the files under a folder with limited access the roles of the whole shared drive, so
+every drive member could find them. A shared drive item for which Drive shows no parent folder, for example
+one shared with a non-member, no longer gets the roles of the drive: only its direct permissions, or else
+`default_permissions`. A custom `fields` with `permissions(...)` needs `view` inside it. Run a full crawl after upgrading to replace those roles. If
+`incremental=true` and `full_walk_interval_hours` is `0`, delete the `last_full_walk` line once.
+
 ### Shared drive documents indexed with `crawl_target=users`
 
 Earlier versions read shared drive items from the change feeds of users in an incremental crawl, although

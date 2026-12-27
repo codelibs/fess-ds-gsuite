@@ -94,6 +94,9 @@ impersonates through domain-wide delegation; it is required unless `crawl_target
 | `spaces` | (none) | Used by `crawl_target=legacy` and `users` only |
 | `fields` | explicit projection | File field projection. Set `*` to request every field |
 
+A custom projection that lists `permissions(...)` must keep `view` inside it; without it, permissions of a
+view such as `view=metadata` become roles.
+
 #### Access control
 
 | Parameter | Default | Description |
@@ -108,6 +111,22 @@ and the crawl logs a WARN.
 ```
 role=file.roles
 ```
+
+A shared drive item in or under a folder with
+[limited access](https://developers.google.com/workspace/drive/api/guides/limited-expansive-access) gets the
+roles of the nearest such folder instead of those of the shared drive, plus its own direct permissions.
+Permissions that only show such a folder without its content (`view=metadata`) grant no role. To find the
+folders, the crawl calls `files.get` once for every folder above the crawled items, and
+`permissions.list` once for every folder with limited access. If one of these folders cannot be read, the
+items under it are not indexed and `default_permissions` is not used for them; if Drive refuses the
+request, their indexed documents are deleted as well.
+
+If Drive does not show a parent folder, for example for an item shared with someone who is not a member of
+the shared drive, the item gets only its direct permissions. When that leaves no role,
+`default_permissions` applies, and without it the item is skipped and its indexed document is deleted.
+
+Limitations: a direct share on a folder between the folder with limited access and the file is not picked
+up, and a changed restriction applies to search results only after the next full crawl.
 
 #### Performance
 

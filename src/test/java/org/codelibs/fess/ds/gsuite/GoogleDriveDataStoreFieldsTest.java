@@ -90,6 +90,12 @@ public class GoogleDriveDataStoreFieldsTest extends UnitDsTestCase {
         }
     }
 
+    @Test
+    public void test_permissionProjectionsRequestTheView() {
+        assertTrue(GSuiteClient.PERMISSION_FIELDS.contains("view"));
+        assertTrue(GoogleDriveDataStore.DEFAULT_FILE_FIELDS.matches(".*permissions\\([^)]*\\bview\\b[^)]*\\).*"));
+    }
+
     /**
      * Every field {@code buildFileMap} hands to the script context has to be in the projection.
      * A field that is absent is simply null in a crawl script, with nothing logged.

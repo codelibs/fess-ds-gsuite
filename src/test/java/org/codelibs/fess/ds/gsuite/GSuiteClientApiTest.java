@@ -15,6 +15,8 @@
  */
 package org.codelibs.fess.ds.gsuite;
 
+import java.nio.charset.StandardCharsets;
+import java.net.URLDecoder;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -139,6 +141,21 @@ public class GSuiteClientApiTest extends UnitDsTestCase {
             assertTrue(urls.get(0), urls.get(0).contains("supportsAllDrives=true"));
             assertTrue(urls.get(0), urls.get(0).contains("pageSize=100"));
             assertTrue(urls.get(1), urls.get(1).contains("pageToken=P2"));
+        }
+    }
+
+    @Test
+    public void test_getFolder_requestsTheAncestryFields() {
+        final MockDriveTransport transport = new MockDriveTransport();
+        transport.queueJson("{\"id\":\"F1\",\"parents\":[\"P1\"],\"inheritedPermissionsDisabled\":true}");
+        try (GSuiteClient client = newClient(newParams(), transport)) {
+            final File folder = client.getFolder("F1");
+            assertEquals(List.of("P1"), folder.getParents());
+            assertTrue(folder.getInheritedPermissionsDisabled());
+            final String url = URLDecoder.decode(transport.getRequestedUrls().get(0), StandardCharsets.UTF_8);
+            assertTrue(url, url.contains("/drive/v3/files/F1?"));
+            assertTrue(url, url.contains("fields=id,parents,inheritedPermissionsDisabled"));
+            assertTrue(url, url.contains("supportsAllDrives=true"));
         }
     }
 
