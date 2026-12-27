@@ -20,6 +20,10 @@ manually:
    for a package install).
 3. Restart Fess.
 
+## Upgrading
+
+See [UPGRADING.md](UPGRADING.md) for the steps an upgrade may need.
+
 ## Breaking Changes in 15.9
 
 A configuration written for 15.8 or earlier does not carry over unchanged. Read this
@@ -159,6 +163,10 @@ documents would otherwise sweep away every document it did not touch. The plugin
 `start_page_tokens` and `crawl_signature` back into the parameter field to carry the
 change feed position between runs; leave both to the plugin.
 
+The change feed of a user does not include shared drive items, like the full listing of a user. Changes
+in the shared drives of your domain are read from the feed of each drive (`shared_drives` and `both`);
+`legacy` reads shared drive items from its own feed.
+
 The documents of an incremental configuration have no expiration date, because unchanged files are not
 written again, so "Delete old documents" does not remove them.
 
@@ -175,7 +183,8 @@ permissions of a shared drive is different, because a user who is not a domain a
 too: `default_permissions` applies, and without it the file is skipped and the indexed document is not
 deleted. Any other failure to fetch permissions is recorded as a failure URL and deletes nothing. An
 incremental run then does not save the start page tokens, so the next run reads the same changes again,
-and a full walk that is due repeats on every run, for as long as the failure lasts.
+and a full walk that is due repeats on every run, for as long as the failure lasts. The tokens are also
+kept when the document of a trashed or removed file cannot be deleted.
 
 To drop the documents of files that vanished without the change feed reporting it, run the configuration
 once with `incremental=false`. When you set `incremental` back to `true`, delete the `last_full_walk` line.

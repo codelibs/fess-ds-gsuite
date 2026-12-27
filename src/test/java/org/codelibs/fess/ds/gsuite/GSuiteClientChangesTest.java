@@ -159,6 +159,26 @@ public class GSuiteClientChangesTest extends UnitDsTestCase {
     }
 
     /**
+     * The full listing of a user does not include shared drive items, so the change feed of a user must
+     * not either: what one user may see of a shared drive file is not its ACL, and a change applied from
+     * that view would replace the roles of the document or delete it.
+     */
+    @Test
+    public void test_getChanges_perUserClientExcludesSharedDriveItems() {
+        final MockDriveTransport mockTransport = new MockDriveTransport();
+        mockTransport.queueJson("{\"newStartPageToken\":\"5\",\"changes\":[]}");
+        try (GSuiteClient client = new GSuiteClient(newParams(), mockTransport)) {
+            final GSuiteClient userClient = client.forUser("u1@example.com");
+            // without the credentials: the transport is a mock
+            userClient.drive = GSuiteClientApiTest.newDrive(mockTransport);
+            userClient.getChanges("1", null, change -> fail("no change is expected"));
+        }
+        final String url = mockTransport.getRequestedUrls().get(0);
+        assertTrue(url, url.contains("includeItemsFromAllDrives=false"));
+        assertTrue("supportsAllDrives", url.contains("supportsAllDrives=true"));
+    }
+
+    /**
      * The file projection configured by the data store must reach changes.list nested under
      * changes(file(...)), and the change level fields the incremental crawl needs must be there too.
      */
