@@ -375,26 +375,6 @@ public class GSuiteClientApiTest extends UnitDsTestCase {
         }
     }
 
-    /** The Drive of a suspended user cannot be read with delegation, so listing it would only fail. */
-    @Test
-    public void test_listUsers_skipsSuspendedUser() {
-        final MockDriveTransport mockTransport = new MockDriveTransport();
-        mockTransport.queueJson("{\"users\":[{\"primaryEmail\":\"a@example.com\",\"suspended\":true},"
-                + "{\"primaryEmail\":\"b@example.com\",\"suspended\":false}]}");
-        try (GSuiteClient client = new GSuiteClient(newParams(), mockTransport) {
-            @Override
-            protected HttpRequestFactory createAdminRequestFactory() {
-                return mockTransport.createRequestFactory(request -> {
-                    // no credentials in tests
-                });
-            }
-        }) {
-            assertEquals(List.of("b@example.com"), client.listUsers(null));
-            final String url = mockTransport.getRequestedUrls().get(0);
-            assertTrue(url, url.contains("suspended"));
-        }
-    }
-
     /**
      * The clone must authenticate as the passed user and share only the transport. Nothing is
      * queued on the transport, so any request the clone issued would fail the test.

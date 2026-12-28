@@ -97,9 +97,6 @@ impersonates through domain-wide delegation; it is required unless `crawl_target
 A custom projection that lists `permissions(...)` must keep `view` inside it; without it, permissions of a
 view such as `view=metadata` become roles.
 
-`users` and `both` skip suspended users, with an INFO log. Their My Drive is not listed, so a crawl with
-`incremental=false` treats the documents no other user or drive yields like those of deleted files.
-
 #### Access control
 
 | Parameter | Default | Description |
@@ -224,8 +221,10 @@ everything else and then ends in failure, also with `ignore_error=true`. Keeping
 failed crawl needs Fess 15.11 or later. A document with an expiry date, which a non-incremental crawl sets
 by default, still expires while the failure lasts if it is not read again.
 
-An incremental run drops the start page token of a shared drive or a user that it did not list completely,
-so the next run lists that one in full again, while the others move on to their new tokens.
+An incremental run takes no new start page token for a shared drive or a user that it did not list
+completely, while the others move on to their new tokens. The next run lists that one in full again, or, if
+the listing stood in for a change feed that failed, reads that feed again from the old token. A full walk
+that is due discards the old tokens first, and with them the deletions that were not read.
 
 A shared drive or a user whose `files.list` is refused on its first page (a `404`, or a `403` that is not
 a rate limit or quota error) is left out instead: it is recorded as a failure URL, and the crawl can
@@ -240,7 +239,9 @@ the default of `crawl_target=legacy`. If it persists, use `corpora=user`, which 
 out, or `crawl_target=shared_drives`.
 
 A drive or a user which keeps failing in another way also blocks the removal of stale documents until it
-can be read again. `user_query` can leave such a user out.
+can be read again. `user_query` can leave such a user out, for example `user_query=isSuspended=false` for
+suspended accounts which keep failing; a crawl with `incremental=false` then treats the documents no other
+user or drive yields like those of deleted files.
 
 ### Scripts
 

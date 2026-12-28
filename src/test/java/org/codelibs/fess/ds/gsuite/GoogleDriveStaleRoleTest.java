@@ -768,6 +768,75 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         }
     }
 
+    /** No listing reports a deletion, so the changes since the old token must be read again. */
+    @Test
+    public void test_failedFeedAndFailedListingKeepTheOldToken() {
+        registerHelpers();
+        crawlTarget = GoogleDriveDataStore.TARGET_SHARED_DRIVES;
+        startPageTokens = "{\"drive:D1\":\"T1\",\"drive:D2\":\"T1\"}";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueDrives();
+            client.queueServerError();
+            client.queueToken();
+            client.queueServerError();
+            client.queueChanges();
+
+            crawlAndExpectFailure(client, true, null);
+
+            assertEquals("T1", crawlState.getToken("drive:D1"));
+            assertEquals("T-NEXT", crawlState.getToken("drive:D2"));
+        }
+    }
+
+    @Test
+    public void test_failedFeedAndRefusedListingKeepTheOldToken() {
+        registerHelpers();
+        crawlTarget = GoogleDriveDataStore.TARGET_SHARED_DRIVES;
+        startPageTokens = "{\"drive:D1\":\"T1\",\"drive:D2\":\"T1\"}";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueDrives();
+            client.queueError(404, "notFound");
+            client.queueError(404, "notFound");
+            client.queueError(404, "notFound");
+            client.queueChanges();
+
+            crawl(client, true, null);
+
+            assertEquals("T1", crawlState.getToken("drive:D1"));
+            assertEquals("T-NEXT", crawlState.getToken("drive:D2"));
+        }
+    }
+
+    @Test
+    public void test_failedFeedWithoutANewStartPageTokenKeepsTheOldToken() {
+        registerHelpers();
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueServerError();
+            client.queueServerError();
+            client.queueFiles("f1", "");
+
+            crawl(client, true, null);
+
+            assertEquals(1, stored.size());
+            assertEquals("T1", crawlState.getToken("user:legacy"));
+        }
+    }
+
+    @Test
+    public void test_failedFeedAndCompleteListingTakeTheNewToken() {
+        registerHelpers();
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueServerError();
+            client.queueToken();
+            client.queueFiles("f1", "");
+
+            crawl(client, true, null);
+
+            assertEquals(1, stored.size());
+            assertEquals("T-NEW", crawlState.getToken("user:legacy"));
+        }
+    }
+
     /** An administrator who is not a member of a shared drive must not fail every run. */
     @Test
     public void test_refusedSharedDriveIsLeftOut() {

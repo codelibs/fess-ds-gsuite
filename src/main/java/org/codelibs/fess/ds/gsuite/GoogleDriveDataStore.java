@@ -639,7 +639,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * drain in time, the permissions of a file could not be fetched (other than by a refusal), a
      * document could not be deleted or a request to index documents failed: an advanced token would
      * silently skip the changes that never reached the index. A shared drive or a user that was not
-     * listed completely loses its own token only, so that the next run lists it in full again.
+     * listed completely gets no new token, and the other tokens advance: without a token it is
+     * listed in full again, and with the token of a feed that failed the feed is read again.
      * </p>
      * <p>
      * An incomplete listing and a failed permission lookup also end the run with a
@@ -1072,6 +1073,10 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             logger.warn("Failed to read the changes of {}. Crawling it fully and taking a new token.", scopeKey, e);
             state.removeToken(scopeKey);
             crawlFullyAndAnchor(configMap, client, state, scopeKey, driveId, fullCrawl);
+            if (state.getToken(scopeKey) == null) {
+                // no listing reports a deletion, so the feed is read again from where it failed
+                state.putToken(scopeKey, pageToken);
+            }
         }
     }
 
