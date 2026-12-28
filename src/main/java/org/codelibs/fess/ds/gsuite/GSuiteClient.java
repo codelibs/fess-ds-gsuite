@@ -207,7 +207,7 @@ public class GSuiteClient implements AutoCloseable {
     protected static final int ADMIN_MAX_RESULTS = 500;
 
     /** The field projection used by Admin SDK users.list. */
-    protected static final String ADMIN_USER_FIELDS = "nextPageToken,users(primaryEmail)";
+    protected static final String ADMIN_USER_FIELDS = "nextPageToken,users(primaryEmail,suspended)";
 
     /** Parameter key for the maximum number of retries of a throttled Drive API call. */
     protected static final String MAX_RETRIES = "max_retries";
@@ -1017,6 +1017,7 @@ public class GSuiteClient implements AutoCloseable {
 
     /**
      * Lists the primary email address of every user of the domain through the Admin SDK Directory API.
+     * A suspended user is left out.
      * <p>
      * Implemented as a plain REST call so that {@code google-api-services-admin-directory} does not
      * have to become a dependency: {@code users.list} is a single GET. The response is parsed with
@@ -1069,7 +1070,8 @@ public class GSuiteClient implements AutoCloseable {
     }
 
     /**
-     * Appends the primary email address of every user of one {@code users.list} page to the given list.
+     * Appends the primary email address of every user of one {@code users.list} page to the given list,
+     * except the suspended ones.
      * <p>
      * The page is parsed untyped, so a user without {@code primaryEmail} is skipped rather than
      * added as a null entry.
@@ -1084,7 +1086,11 @@ public class GSuiteClient implements AutoCloseable {
                 if (user instanceof final Map<?, ?> userMap) {
                     final Object email = userMap.get("primaryEmail");
                     if (email != null) {
-                        userList.add(email.toString());
+                        if (Boolean.TRUE.equals(userMap.get("suspended"))) {
+                            logger.info("Skipping the suspended user {}.", email);
+                        } else {
+                            userList.add(email.toString());
+                        }
                     }
                 }
             }

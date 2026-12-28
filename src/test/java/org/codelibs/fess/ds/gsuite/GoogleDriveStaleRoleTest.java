@@ -261,6 +261,10 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             transport.queueJson("{\"startPageToken\":\"T-NEW\"}");
         }
 
+        private void queueChanges() {
+            transport.queueJson("{\"changes\":[],\"newStartPageToken\":\"T-NEXT\"}");
+        }
+
         private void queueDrives() {
             transport.queueJson("{\"drives\":[{\"id\":\"D1\"},{\"id\":\"D2\"}]}");
         }
@@ -717,7 +721,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
     /** Returning normally would let Fess delete the documents of the files that were not listed. */
     @Test
-    public void test_failedListingFailsTheRunAndHoldsTheTokens() {
+    public void test_failedListingFailsTheRunAndDropsTheToken() {
         for (final boolean incremental : new boolean[] { true, false }) {
             for (final boolean laterPage : new boolean[] { true, false }) {
                 registerHelpers();
@@ -737,29 +741,30 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
                     assertEquals("what was listed is indexed", laterPage ? 1 : 0, stored.size());
                     assertEquals(1, failureUrls.size());
                     if (incremental) {
-                        assertTokensHeld();
+                        assertNull(crawlState.getToken("user:legacy"));
                     }
                 }
             }
         }
     }
 
+    /** A drive that cannot be listed must not keep the other drives from advancing their tokens. */
     @Test
-    public void test_failedSharedDriveListingStillCrawlsTheOtherDrives() {
+    public void test_failedSharedDriveDropsItsOwnTokenOnly() {
         registerHelpers();
         crawlTarget = GoogleDriveDataStore.TARGET_SHARED_DRIVES;
-        startPageTokens = "{}";
+        startPageTokens = "{\"drive:D2\":\"T1\"}";
         try (ListingClient client = new ListingClient(new MockDriveTransport())) {
             client.queueDrives();
             client.queueToken();
             client.queueServerError();
-            client.queueToken();
-            client.queueFiles("f1", "");
+            client.queueChanges();
 
             crawlAndExpectFailure(client, true, null);
 
-            assertEquals(1, stored.size());
-            assertTokensHeld();
+            assertNull(crawlState.getToken("drive:D1"));
+            assertEquals("T-NEXT", crawlState.getToken("drive:D2"));
+            assertTokensSaved();
         }
     }
 
@@ -782,8 +787,28 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
                 assertEquals(1, stored.size());
                 assertEquals(1, failureUrls.size());
-                assertTokensSaved();
+                assertNull("the drive is listed in full again", crawlState.getToken("drive:D1"));
+                assertEquals("T-NEW", crawlState.getToken("drive:D2"));
             }
+        }
+    }
+
+    /** A drive read from its change feed counts as read, so the refused one does not fail the run. */
+    @Test
+    public void test_refusedSharedDriveBesideAChangeFeedIsLeftOut() {
+        registerHelpers();
+        crawlTarget = GoogleDriveDataStore.TARGET_SHARED_DRIVES;
+        startPageTokens = "{\"drive:D2\":\"T1\"}";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueDrives();
+            client.queueToken();
+            client.queueError(404, "notFound");
+            client.queueChanges();
+
+            crawl(client, true, null);
+
+            assertNull(crawlState.getToken("drive:D1"));
+            assertEquals("T-NEXT", crawlState.getToken("drive:D2"));
         }
     }
 
@@ -791,18 +816,44 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
     public void test_refusedUserListingIsLeftOut() {
         registerHelpers();
         crawlTarget = GoogleDriveDataStore.TARGET_USERS;
+        startPageTokens = "{}";
         try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueToken();
             client.queueError(403, "domainPolicy");
+            client.queueToken();
             client.queueFiles("f1", "");
 
-            crawl(client, false, null);
+            crawl(client, true, null);
 
             assertEquals(1, stored.size());
             assertEquals(1, failureUrls.size());
+            assertNull(crawlState.getToken("user:a@example.com"));
+            assertEquals("T-NEW", crawlState.getToken("user:b@example.com"));
         }
     }
 
-    /** Every drive and user would be refused, and the run would delete the whole index. */
+    /** E.g. the Drive service is turned off for the domain: leaving every user out would empty the index. */
+    @Test
+    public void test_refusalOfEveryListingFailsTheRun() {
+        for (final String target : new String[] { GoogleDriveDataStore.TARGET_USERS, GoogleDriveDataStore.TARGET_SHARED_DRIVES }) {
+            registerHelpers();
+            resetRecords();
+            crawlTarget = target;
+            try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+                if (GoogleDriveDataStore.TARGET_SHARED_DRIVES.equals(target)) {
+                    client.queueDrives();
+                }
+                client.queueError(403, "domainPolicy");
+                client.queueError(403, "domainPolicy");
+
+                crawlAndExpectFailure(client, false, null);
+
+                assertEquals(2, failureUrls.size());
+            }
+        }
+    }
+
+    /** A wrong set up is not a refusal of one drive or user, even when another one can be read. */
     @Test
     public void test_setUpErrorIsNotARefusedListing() {
         for (final String reason : new String[] { "accessNotConfigured", "insufficientPermissions" }) {
@@ -811,9 +862,11 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             crawlTarget = GoogleDriveDataStore.TARGET_USERS;
             try (ListingClient client = new ListingClient(new MockDriveTransport())) {
                 client.queueError(403, reason);
-                client.queueError(403, reason);
+                client.queueFiles("f1", "");
 
                 crawlAndExpectFailure(client, false, null);
+
+                assertEquals(1, stored.size());
             }
         }
     }
@@ -856,7 +909,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             crawlAndExpectFailure(client, true, null);
 
             assertEquals(1, stored.size());
-            assertTokensHeld();
+            assertNull(crawlState.getToken("user:legacy"));
         }
     }
 
