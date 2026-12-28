@@ -200,14 +200,32 @@ it earlier, in a full crawl as well as an incremental one. So is a file whose ow
 refuses to list (a `404`, or a `403` that is not a rate limit or quota error). A refusal to list the
 permissions of a shared drive is different, because a user who is not a domain administrator is refused
 too: `default_permissions` applies, and without it the file is skipped and the indexed document is not
-deleted. Any other failure to fetch permissions is recorded as a failure URL and deletes nothing. An
-incremental run then does not save the start page tokens, so the next run reads the same changes again,
-and a full walk that is due repeats on every run, for as long as the failure lasts. The tokens are also
-kept when the document of a trashed or removed file cannot be deleted, and when a request to index
-documents fails.
+deleted. Any other failure to fetch permissions is recorded as a failure URL and deletes nothing: the
+crawl goes on and then ends in failure, see [Listings and permissions which cannot be
+read](#listings-and-permissions-which-cannot-be-read). The start page tokens are also kept when the
+document of a trashed or removed file cannot be deleted, and when a request to index documents fails.
 
 To drop the documents of files that vanished without the change feed reporting it, run the configuration
 once with `incremental=false`. When you set `incremental` back to `true`, delete the `last_full_walk` line.
+
+#### Listings and permissions which cannot be read
+
+Fess deletes the documents which a successful crawl did not see. A crawl which could not read a file
+listing or the permissions of a file therefore records the failure in the failure URL list, processes
+everything else and then ends in failure, also with `ignore_error=true`. A listing flagged
+`incompleteSearch` by Drive counts as such a failure. An incremental run then does not save the start
+page tokens, so the next run reads the same changes again, and a full walk that is due repeats on every
+run, for as long as the failure lasts. Keeping the old documents of a failed crawl needs Fess 15.11 or
+later.
+
+A shared drive or a user whose `files.list` is refused on its first page (a `404`, or a `403` that is not
+a rate limit or quota error) is left out instead, is recorded as a failure URL, and the crawl can
+succeed: this is how Drive answers, for example, for a shared drive the administrator is not a member of.
+Its documents are then removed like those of deleted files. The listing of `legacy`, a `403` reporting
+`accessNotConfigured` or `insufficientPermissions`, and a failure after the first page are never left out.
+
+A drive or a user which keeps failing in another way also blocks the removal of stale documents until it
+can be read again. `user_query` can leave such a user out.
 
 ### Scripts
 

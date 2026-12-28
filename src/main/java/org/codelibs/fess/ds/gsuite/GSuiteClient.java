@@ -620,7 +620,7 @@ public class GSuiteClient implements AutoCloseable {
             } while (pageToken != null);
         } catch (final IOException e) {
             // The token of the next page died with the failed page, so this listing cannot resume.
-            reportFailure(target, e);
+            reportFailure(target, toListingFailure(e, pageToken));
         }
     }
 
@@ -669,15 +669,29 @@ public class GSuiteClient implements AutoCloseable {
     }
 
     /**
+     * Wraps the failure of a later page, so that it cannot be taken for a listing that was refused
+     * as a whole. An interruption is left as it is for {@link #reportFailure}.
+     *
+     * @param e The failure.
+     * @param pageToken The token of the failed page, null for the first page.
+     * @return The failure to report.
+     */
+    private static IOException toListingFailure(final IOException e, final String pageToken) {
+        if (pageToken == null || e.getCause() instanceof InterruptedException) {
+            return e;
+        }
+        return new IOException("The listing stopped after its first page.", e);
+    }
+
+    /**
      * Called when a files.list response is flagged {@code incompleteSearch}, meaning Drive could not
      * search every corpus and the result set is silently short.
      *
      * @param target The description of the listing, naming the corpora and the query.
      */
     protected void onIncompleteSearch(final String target) {
-        logger.warn(
-                "Drive could not search every corpus for {}, so the result is incomplete " + "and some items are missing from this crawl.",
-                target);
+        failureHandler.accept(target,
+                new IOException("Drive could not search every corpus, so the result is incomplete and some items are missing from it."));
     }
 
     /**
@@ -863,7 +877,7 @@ public class GSuiteClient implements AutoCloseable {
                 pageToken = result.getNextPageToken();
             } while (pageToken != null);
         } catch (final IOException e) {
-            reportFailure(target, e);
+            reportFailure(target, toListingFailure(e, pageToken));
         }
     }
 

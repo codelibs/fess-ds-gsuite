@@ -65,6 +65,7 @@ import org.codelibs.fesen.opensearch.index.query.QueryBuilders;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.api.client.googleapis.json.GoogleJsonResponseException;
 import com.google.api.services.drive.model.Change;
 import com.google.api.services.drive.model.File;
 
@@ -146,6 +147,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
 
     /** Config map key holding the flag that keeps the stored start page tokens of the run. */
     private static final String HOLD_START_PAGE_TOKENS = "hold_start_page_tokens";
+
+    /** Config map key holding the flag that fails the run because something could not be read from Drive. */
+    private static final String INCOMPLETE_CRAWL = "incomplete_crawl";
 
     /** Parameter key that enables incremental crawling. */
     protected static final String INCREMENTAL = "incremental";
@@ -629,9 +633,15 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * When the configuration is incremental every scope is walked through its own change feed
      * instead of a full listing, and the start page tokens are persisted once the executor has
      * drained. They are <em>not</em> persisted when the crawl was stopped, the executor did not
-     * drain in time, the permissions of a file could not be fetched (other than by a refusal), a
-     * document could not be deleted or a request to index documents failed: an advanced token would
-     * silently skip the changes that never reached the index.
+     * drain in time, a listing was incomplete, the permissions of a file could not be fetched
+     * (other than by a refusal), a document could not be deleted or a request to index documents
+     * failed: an advanced token would silently skip the changes that never reached the index.
+     * </p>
+     * <p>
+     * An incomplete listing and a failed permission lookup also end the run with a
+     * {@link DataStoreException}, after everything else was crawled, so that Fess does not delete
+     * the documents of earlier runs. A shared drive or a user whose listing is refused is left out
+     * without failing the run, see {@link #isRefusedListing(Exception)}.
      * </p>
      * <p>
      * The tokens are checked against {@link #buildCrawlSignature} before anything is crawled, so a
@@ -650,9 +660,6 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
             final GSuiteClient client) {
         final String crawlTarget = (String) configMap.get(CRAWL_TARGET);
-        // A listing the client could not finish must not disappear: the crawl goes on, but the
-        // operator has to find the failure in the log and in the failure URL list.
-        client.setFailureHandler((target, e) -> handleClientFailure(dataConfig, target, e));
         // changes.list nests the file under changes(file(...)), so it needs the inner projection.
         client.setFileFields(getFileFieldProjection(paramMap));
         final DriveCrawlState state = isIncrementalConfig(dataConfig) ? newCrawlState(dataConfig) : null;
@@ -661,6 +668,18 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         // set when the next run has to read the same changes again
         final AtomicBoolean holdTokens = new AtomicBoolean();
         configMap.put(HOLD_START_PAGE_TOKENS, holdTokens);
+        // set when something could not be read, so that the run fails
+        final AtomicBoolean incomplete = new AtomicBoolean();
+        configMap.put(INCOMPLETE_CRAWL, incomplete);
+        // A listing the client could not finish must not disappear: the crawl goes on, but the
+        // operator has to find the failure in the log and in the failure URL list.
+        client.setFailureHandler((target, e) -> {
+            handleClientFailure(dataConfig, target, e);
+            // legacy has no drive or user to leave out: its one listing is the whole crawl
+            if (TARGET_LEGACY.equals(crawlTarget) || !isRefusedListing(e)) {
+                markIncomplete(configMap);
+            }
+        });
         // A file shared with several users shows up once per viewpoint, so index it once.
         final Set<String> crawledFileIds = ConcurrentHashMap.newKeySet();
         final ExecutorService executorService = newFixedThreadPool(Integer.parseInt(paramMap.getAsString(NUMBER_OF_THREADS, "1")));
@@ -685,7 +704,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final boolean drained = executorService.awaitTermination(getThreadPoolTimeoutSeconds(paramMap), TimeUnit.SECONDS);
             if (state != null) {
                 if (alive && drained && holdTokens.get()) {
-                    logger.warn("Some permissions could not be fetched or applied, or some documents could not be deleted, so the "
+                    logger.warn("Some files or permissions could not be read or applied, or some documents could not be deleted, so the "
                             + "start page tokens are left untouched and the next run reads the same changes again.");
                 } else if (alive && drained) {
                     // the last documents are sent here: saving the tokens first would lose them if the request failed
@@ -707,6 +726,11 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 // returning normally would let Fess remove the documents of the cancelled tasks
                 throw new DataStoreException("The crawling tasks did not finish within " + getThreadPoolTimeoutSeconds(paramMap)
                         + " seconds, so the crawl is incomplete. Increase " + THREAD_POOL_TIMEOUT_SECONDS + " if this happens regularly.");
+            }
+            if (incomplete.get()) {
+                // Fess keeps the documents of earlier runs only when storeData does not return normally
+                throw new DataStoreException("Some files or permissions could not be read from Google Drive, so the crawl is incomplete. "
+                        + "See the failure URLs of this data config.");
             }
         } catch (final InterruptedException e) {
             throw new InterruptedRuntimeException(e);
@@ -869,6 +893,23 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         } catch (final Exception ex) {
             logger.warn("Failed to record the failure of {}.", target, ex);
         }
+    }
+
+    /**
+     * Returns whether a failed listing of one shared drive or one user says that it is not open to
+     * the crawler, as opposed to a listing that should have worked. Only the first page can say so:
+     * the client wraps the failure of a later one.
+     *
+     * @param e The failure of the listing.
+     * @return true when the drive or the user is left out without failing the crawl.
+     */
+    protected boolean isRefusedListing(final Exception e) {
+        if (!(e instanceof final GoogleJsonResponseException response) || !DrivePermissionResolver.isAccessRefused(response)) {
+            return false;
+        }
+        // these say that the crawler itself is set up wrongly, which refuses every drive and user
+        final String content = response.getContent();
+        return content == null || !content.contains("\"accessNotConfigured\"") && !content.contains("\"insufficientPermissions\"");
     }
 
     /**
@@ -1244,6 +1285,18 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     }
 
     /**
+     * Fails this run and keeps its start page tokens, because something could not be read.
+     *
+     * @param configMap The configuration map.
+     */
+    private void markIncomplete(final Map<String, Object> configMap) {
+        holdStartPageTokens(configMap);
+        if (configMap.get(INCOMPLETE_CRAWL) instanceof final AtomicBoolean incomplete) {
+            incomplete.set(true);
+        }
+    }
+
+    /**
      * Submits one file for processing unless the crawl was stopped or the file was already seen.
      * <p>
      * The de-duplication is the single atomic {@link Set#add(Object)} on a concurrent set: a
@@ -1502,7 +1555,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 if (DrivePermissionResolver.isAccessRefused(e)) {
                     deleteDocument(dataConfig, configMap, url);
                 } else {
-                    holdStartPageTokens(configMap);
+                    markIncomplete(configMap);
                 }
                 throw e;
             }

@@ -27,6 +27,7 @@ import org.codelibs.fesen.opensearch.index.query.TermQueryBuilder;
 import org.codelibs.fess.app.service.FailureUrlService;
 import org.codelibs.fess.ds.callback.IndexUpdateCallback;
 import org.codelibs.fess.entity.DataStoreParams;
+import org.codelibs.fess.exception.DataStoreException;
 import org.codelibs.fess.helper.CrawlerStatsHelper;
 import org.codelibs.fess.helper.FileTypeHelper;
 import org.codelibs.fess.helper.PermissionHelper;
@@ -210,6 +211,67 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         }
     }
 
+    /** A client that lists the drives and the files through the mock transport. */
+    private static final class ListingClient extends GSuiteClient {
+
+        private final MockDriveTransport transport;
+
+        ListingClient(final MockDriveTransport transport) {
+            super(GSuiteClientApiTest.newFastRetryParams(), transport);
+            this.transport = transport;
+        }
+
+        @Override
+        protected GoogleCredentials createCredentials() {
+            return null;
+        }
+
+        @Override
+        protected HttpRequestInitializer createRequestInitializer(final GoogleCredentials googleCredentials) {
+            return request -> {
+                // no authentication: the transport is a mock
+            };
+        }
+
+        @Override
+        public List<String> listUsers(final String userQuery) {
+            return List.of("a@example.com", "b@example.com");
+        }
+
+        @Override
+        public GSuiteClient forUser(final String userEmail) {
+            final ListingClient userClient = new ListingClient(transport);
+            userClient.setFailureHandler(failureHandler);
+            return userClient;
+        }
+
+        private void queueError(final int status, final String reason) {
+            transport.queue(status, "application/json; charset=UTF-8",
+                    "{\"error\":{\"code\":" + status + ",\"errors\":[{\"reason\":\"" + reason + "\"}],\"message\":\"" + reason + "\"}}");
+        }
+
+        /** The request and its two retries. */
+        private void queueServerError() {
+            queueError(500, "backendError");
+            queueError(500, "backendError");
+            queueError(500, "backendError");
+        }
+
+        private void queueToken() {
+            transport.queueJson("{\"startPageToken\":\"T-NEW\"}");
+        }
+
+        private void queueDrives() {
+            transport.queueJson("{\"drives\":[{\"id\":\"D1\"},{\"id\":\"D2\"}]}");
+        }
+
+        /** A page of files.list holding one file that a user can read. */
+        private void queueFiles(final String id, final String more) {
+            transport.queueJson("{" + more + "\"files\":[{\"id\":\"" + id + "\",\"name\":\"" + id + ".txt\",\"mimeType\":\"text/plain\","
+                    + "\"size\":\"11\",\"permissions\":[{\"type\":\"user\",\"emailAddress\":\"a@example.com\"}]}]}");
+        }
+    }
+
     private static File newFile(final String id) {
         return new File().setId(id)
                 .setName(id + ".txt")
@@ -247,7 +309,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         };
     }
 
-    private void crawl(final FeedClient client, final boolean incremental, final String defaultPermissions) {
+    private void crawl(final GSuiteClient client, final boolean incremental, final String defaultPermissions) {
         final DataConfig dataConfig = new DataConfig();
         dataConfig.setId("1");
         final DataStoreParams paramMap = GSuiteClientApiTest.newFastRetryParams();
@@ -289,6 +351,10 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             }
         };
         newDataStore().storeFiles(dataConfig, callback, configMap, paramMap, Map.of("url", "url"), new HashMap<>(), client);
+    }
+
+    private void crawlAndExpectFailure(final GSuiteClient client, final boolean incremental, final String defaultPermissions) {
+        org.junit.jupiter.api.Assertions.assertThrows(DataStoreException.class, () -> crawl(client, incremental, defaultPermissions));
     }
 
     private void assertDeleted(final String url) {
@@ -409,7 +475,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             client.add(newFile("f1").setDriveId("D9").setParents(List.of("D9")));
             client.add(newFile("f2").setDriveId("D9").setParents(List.of("D9")));
 
-            crawl(client, true, "{role}guest");
+            crawlAndExpectFailure(client, true, "{role}guest");
 
             assertTrue(deleteQueries.isEmpty());
             assertTrue(stored.isEmpty());
@@ -482,7 +548,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             transport.queue(403, "text/html", "<html>Forbidden</html>");
             client.add(newFile("f1").setHasAugmentedPermissions(Boolean.TRUE));
 
-            crawl(client, true, null);
+            crawlAndExpectFailure(client, true, null);
 
             assertTrue(deleteQueries.isEmpty());
             assertEquals(List.of(URL), failureUrls);
@@ -497,7 +563,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             client.queueError(403, "dailyLimitExceeded");
             client.add(newFile("f1").setDriveId("D9").setParents(List.of("D9")));
 
-            crawl(client, true, null);
+            crawlAndExpectFailure(client, true, null);
 
             assertTrue(deleteQueries.isEmpty());
             assertEquals(1, failureUrls.size());
@@ -513,7 +579,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             client.queueError(401, "authError");
             client.add(newFile("f1").setHasAugmentedPermissions(Boolean.TRUE));
 
-            crawl(client, true, null);
+            crawlAndExpectFailure(client, true, null);
 
             assertTrue(deleteQueries.isEmpty());
             assertTrue(stored.isEmpty());
@@ -565,7 +631,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
                 client.add(newFile("f1").setDriveId("D9").setParents(List.of("locked")));
                 client.add(newFile("f2").setDriveId("D9").setParents(List.of("locked")));
 
-                crawl(client, incremental, "{role}guest");
+                crawlAndExpectFailure(client, incremental, "{role}guest");
 
                 assertTrue(deleteQueries.isEmpty());
                 assertTrue(stored.isEmpty());
@@ -646,6 +712,151 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
                     assertTokensSaved();
                 }
             }
+        }
+    }
+
+    /** Returning normally would let Fess delete the documents of the files that were not listed. */
+    @Test
+    public void test_failedListingFailsTheRunAndHoldsTheTokens() {
+        for (final boolean incremental : new boolean[] { true, false }) {
+            for (final boolean laterPage : new boolean[] { true, false }) {
+                registerHelpers();
+                resetRecords();
+                startPageTokens = "{}";
+                try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+                    if (incremental) {
+                        client.queueToken();
+                    }
+                    if (laterPage) {
+                        client.queueFiles("f1", "\"nextPageToken\":\"p2\",");
+                    }
+                    client.queueServerError();
+
+                    crawlAndExpectFailure(client, incremental, null);
+
+                    assertEquals("what was listed is indexed", laterPage ? 1 : 0, stored.size());
+                    assertEquals(1, failureUrls.size());
+                    if (incremental) {
+                        assertTokensHeld();
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void test_failedSharedDriveListingStillCrawlsTheOtherDrives() {
+        registerHelpers();
+        crawlTarget = GoogleDriveDataStore.TARGET_SHARED_DRIVES;
+        startPageTokens = "{}";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueDrives();
+            client.queueToken();
+            client.queueServerError();
+            client.queueToken();
+            client.queueFiles("f1", "");
+
+            crawlAndExpectFailure(client, true, null);
+
+            assertEquals(1, stored.size());
+            assertTokensHeld();
+        }
+    }
+
+    /** An administrator who is not a member of a shared drive must not fail every run. */
+    @Test
+    public void test_refusedSharedDriveIsLeftOut() {
+        for (final int status : new int[] { 404, 403 }) {
+            registerHelpers();
+            resetRecords();
+            crawlTarget = GoogleDriveDataStore.TARGET_SHARED_DRIVES;
+            startPageTokens = "{}";
+            try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+                client.queueDrives();
+                client.queueToken();
+                client.queueError(status, status == 404 ? "notFound" : "teamDriveMembershipRequired");
+                client.queueToken();
+                client.queueFiles("f1", "");
+
+                crawl(client, true, null);
+
+                assertEquals(1, stored.size());
+                assertEquals(1, failureUrls.size());
+                assertTokensSaved();
+            }
+        }
+    }
+
+    @Test
+    public void test_refusedUserListingIsLeftOut() {
+        registerHelpers();
+        crawlTarget = GoogleDriveDataStore.TARGET_USERS;
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueError(403, "domainPolicy");
+            client.queueFiles("f1", "");
+
+            crawl(client, false, null);
+
+            assertEquals(1, stored.size());
+            assertEquals(1, failureUrls.size());
+        }
+    }
+
+    /** Every drive and user would be refused, and the run would delete the whole index. */
+    @Test
+    public void test_setUpErrorIsNotARefusedListing() {
+        for (final String reason : new String[] { "accessNotConfigured", "insufficientPermissions" }) {
+            registerHelpers();
+            resetRecords();
+            crawlTarget = GoogleDriveDataStore.TARGET_USERS;
+            try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+                client.queueError(403, reason);
+                client.queueError(403, reason);
+
+                crawlAndExpectFailure(client, false, null);
+            }
+        }
+    }
+
+    @Test
+    public void test_refusalAfterTheFirstPageFailsTheRun() {
+        registerHelpers();
+        crawlTarget = GoogleDriveDataStore.TARGET_SHARED_DRIVES;
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueDrives();
+            client.queueFiles("f1", "\"nextPageToken\":\"p2\",");
+            client.queueError(403, "insufficientFilePermissions");
+            client.queueFiles("f2", "");
+
+            crawlAndExpectFailure(client, false, null);
+
+            assertEquals(2, stored.size());
+        }
+    }
+
+    /** The legacy listing is the whole crawl, so a refusal leaves nothing out on purpose. */
+    @Test
+    public void test_refusedLegacyListingFailsTheRun() {
+        registerHelpers();
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueError(404, "notFound");
+
+            crawlAndExpectFailure(client, false, null);
+        }
+    }
+
+    @Test
+    public void test_incompleteSearchFailsTheRun() {
+        registerHelpers();
+        startPageTokens = "{}";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueToken();
+            client.queueFiles("f1", "\"incompleteSearch\":true,");
+
+            crawlAndExpectFailure(client, true, null);
+
+            assertEquals(1, stored.size());
+            assertTokensHeld();
         }
     }
 

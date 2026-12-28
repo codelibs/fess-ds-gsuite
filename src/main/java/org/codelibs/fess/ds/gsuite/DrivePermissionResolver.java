@@ -344,7 +344,8 @@ public class DrivePermissionResolver {
      * @return true for a 404, or a 403 that does not report a rate limit or a quota.
      */
     protected static boolean isAccessRefused(final Throwable t) {
-        if (!(t.getCause() instanceof final GoogleJsonResponseException e) || e.getDetails() == null) {
+        final Throwable cause = t instanceof GoogleJsonResponseException ? t : t.getCause();
+        if (!(cause instanceof final GoogleJsonResponseException e) || e.getDetails() == null) {
             return false;
         }
         if (e.getStatusCode() != 403) {
