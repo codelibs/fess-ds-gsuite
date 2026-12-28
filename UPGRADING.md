@@ -13,10 +13,11 @@ after upgrading to replace those roles. If `incremental=true` and `full_walk_int
 the `last_full_walk` line once.
 
 The crawl now skips an item when no role is left for it or a folder above it cannot be read, and does not
-rewrite the document indexed earlier. A crawl with `incremental=false` deletes that document when it
-completes, unless you set `delete_old_docs=false`. The documents of an incremental configuration stay: run
-it once with `incremental=false` (remove a `delete_old_docs=false` line if there is one), then set
-`incremental=true` again and delete the `last_full_walk` line.
+rewrite the document indexed earlier. To delete those documents, remove a `delete_old_docs=false` line if
+there is one and run the crawl once with `incremental=false` and `keep_expires_docs=false`. Without that run,
+they stay until they expire; the documents of an incremental configuration do not expire. If you crawl
+incrementally, afterwards remove the `keep_expires_docs` line, set `incremental=true` again and delete the
+`last_full_walk` line.
 
 ## 15.10.1
 
