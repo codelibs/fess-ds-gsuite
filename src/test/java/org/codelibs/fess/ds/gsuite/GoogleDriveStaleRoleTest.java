@@ -487,6 +487,28 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         }
     }
 
+    /** A full walk lists the trash too: there is nothing to read again for such an entry. */
+    @Test
+    public void test_trashedFileInAListingDoesNotHoldTheTokens() {
+        registerHelpers();
+        buffering = true;
+        crawlTarget = GoogleDriveDataStore.TARGET_USERS;
+        startPageTokens = "{\"user:a@example.com\":\"T1\"}";
+        final String file = "\"id\":\"f1\",\"name\":\"f1.txt\",\"mimeType\":\"text/plain\",\"size\":\"11\","
+                + "\"permissions\":[{\"type\":\"user\",\"emailAddress\":\"a@example.com\"}]";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.transport.queueJson("{\"changes\":[{\"fileId\":\"f1\",\"file\":{" + file + "}},{\"fileId\":\"f1\",\"file\":{" + file
+                    + ",\"trashed\":true}}],\"newStartPageToken\":\"T-NEXT\"}");
+            client.queueToken();
+            client.transport.queueJson("{\"files\":[{" + file + ",\"trashed\":true}]}");
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete"), events);
+            assertTokensSaved();
+        }
+    }
+
     @Test
     public void test_fileChangedAndThenTrashedIsSentBeforeItIsDeleted() {
         registerHelpers();

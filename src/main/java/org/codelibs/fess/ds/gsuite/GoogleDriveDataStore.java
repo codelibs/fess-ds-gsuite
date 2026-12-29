@@ -883,7 +883,13 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     @SuppressWarnings("unchecked")
     private boolean recordLiveFile(final Map<String, Object> configMap, final File file, final Object scope) {
         if (isOutdated(configMap, file.getId())) {
-            holdStartPageTokens(configMap);
+            // a trashed entry of a listing does not bring the file back, so there is nothing to read again
+            if (!Boolean.TRUE.equals(file.getTrashed())) {
+                if (logger.isDebugEnabled()) {
+                    logger.debug("Holding the start page tokens to read {} again: it was taken back and is reported again.", file.getId());
+                }
+                holdStartPageTokens(configMap);
+            }
             return false;
         }
         if (file.getId() != null && !Boolean.TRUE.equals(file.getTrashed()) && configMap.get(LIVE_SCOPES) instanceof final Map<?, ?> map) {
@@ -1395,7 +1401,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * A change feed is per scope and {@code removed} covers a loss of access as well as a deletion,
      * so during a crawl such a change is applied only after every scope is read. It is dropped when
      * another scope reported the file as it is now and the file was indexed again, see
-     * {@link #getReplacedFileIds}. A trashed file is deleted at once.
+     * {@link #getReplacedFileIds}. A trashed file is deleted at once unless this run has reported it as
+     * readable; then it waits like a removed one.
      * </p>
      *
      * @param dataConfig The data configuration.
