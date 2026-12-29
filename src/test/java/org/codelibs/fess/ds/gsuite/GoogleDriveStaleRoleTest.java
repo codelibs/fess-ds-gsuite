@@ -42,6 +42,7 @@ import org.junit.jupiter.api.Test;
 import com.google.api.client.http.HttpRequestInitializer;
 import com.google.api.services.drive.model.Change;
 import com.google.api.services.drive.model.File;
+import com.google.api.services.drive.model.Permission;
 import com.google.auth.oauth2.GoogleCredentials;
 
 /**
@@ -67,6 +68,14 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
     private String startPageTokens = "{\"user:legacy\":\"T1\"}";
 
     private boolean fullWalkDue;
+
+    /** Holds documents back until commit() is called, like the callback of a running Fess. */
+    private boolean buffering;
+
+    private final List<Map<String, Object>> buffer = new ArrayList<>();
+
+    /** The order in which documents were sent, refreshed and deleted. */
+    private final List<String> events = new ArrayList<>();
 
     @Override
     protected String prepareConfigFile() {
@@ -207,6 +216,10 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             feed.add(new Change().setFileId(file.getId()).setFile(file));
         }
 
+        private void remove(final String id) {
+            feed.add(new Change().setFileId(id).setRemoved(true));
+        }
+
         private void queueError(final int status, final String reason) {
             transport.queue(status, "application/json; charset=UTF-8",
                     "{\"error\":{\"code\":" + status + ",\"errors\":[{\"reason\":\"" + reason + "\"}],\"message\":\"" + reason + "\"}}");
@@ -298,7 +311,13 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
                     throw deleteFailure;
                 }
                 deleteQueries.add(queryBuilder);
+                events.add("delete");
                 return 1L;
+            }
+
+            @Override
+            protected void refreshDocuments() {
+                events.add("refresh");
             }
 
             @Override
@@ -342,7 +361,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         final IndexUpdateCallback callback = new IndexUpdateCallback() {
             @Override
             public void store(final DataStoreParams params, final Map<String, Object> dataMap) {
-                stored.add(dataMap);
+                (buffering ? buffer : stored).add(dataMap);
             }
 
             @Override
@@ -357,7 +376,11 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             @Override
             public void commit() {
-                // no-op
+                if (!buffer.isEmpty()) {
+                    stored.addAll(buffer);
+                    buffer.clear();
+                    events.add("send");
+                }
             }
         };
         newDataStore().storeFiles(dataConfig, callback, configMap, paramMap, Map.of("url", "url"), new HashMap<>(), client);
@@ -386,6 +409,21 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
     /** The next run has to read the same changes again. */
     private void assertTokensHeld() {
         assertEquals(0, crawlState.updates.get());
+    }
+
+    /** A delete query matches only what was sent and refreshed, so the documents of the run go out first. */
+    @Test
+    public void test_fileChangedAndThenRemovedIsSentBeforeItIsDeleted() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newFile("f1").setPermissions(List.of(new Permission().setType("user").setEmailAddress("a@example.com"))));
+            client.remove("f1");
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete"), events);
+        }
     }
 
     @Test

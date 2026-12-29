@@ -798,7 +798,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             throw new InterruptedRuntimeException(e);
         } finally {
             executorService.shutdownNow();
-            // a crawl that failed on the way must still delete: a token which has moved on does not report the removal again
+            // a crawl that failed on the way still deletes: a configuration change would discard the tokens not saved here
             applyRemovals(dataConfig, callback, configMap, paramMap, Set.of());
         }
     }
@@ -826,12 +826,25 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                         && !e.getValue().scopes.containsAll(liveScopes.getOrDefault(e.getKey(), Set.of())))
                 .map(Map.Entry::getKey)
                 .collect(Collectors.toSet());
-        if (fileIds.isEmpty()) {
+        if (removals.keySet().stream().noneMatch(storedFileIds::contains)) {
             return fileIds;
         }
-        // the earlier document stays until the new one is sent
+        // the earlier document stays until the new one is sent, and a removal only deletes what the index shows
         commitDocuments(callback);
+        refreshDocuments();
         return callback.getFailure(dataConfig.getConfigId()) == null ? fileIds : Set.of();
+    }
+
+    /**
+     * Makes the sent documents visible to a delete query. Exists as an override point for tests.
+     */
+    protected void refreshDocuments() {
+        ComponentUtil.getSearchEngineClient()
+                .admin()
+                .indices()
+                .prepareRefresh(ComponentUtil.getFessConfig().getIndexDocumentUpdateIndex())
+                .execute()
+                .actionGet();
     }
 
     /**

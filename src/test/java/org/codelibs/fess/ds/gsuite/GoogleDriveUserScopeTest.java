@@ -243,6 +243,11 @@ public class GoogleDriveUserScopeTest extends UnitDsTestCase {
             }
 
             @Override
+            protected void refreshDocuments() {
+                // there is no search engine
+            }
+
+            @Override
             protected DriveCrawlState newCrawlState(final DataConfig dataConfig) {
                 return new DriveCrawlStateTest.CapturingState(dataConfig);
             }
