@@ -194,8 +194,10 @@ in the shared drives of your domain are read from the feed of each drive (`share
 
 A change feed reports a file as removed also when only that user lost access to it. Such a removal
 deletes the document unless, in the same run, another user or shared drive reports the file as it is
-now and it is indexed again. A file which others can still read but which did not change is deleted as
-well, and comes back with its next change or the next full walk.
+now and it is indexed again. If that report was read before the removal, the file is read once more, so
+that the document does not keep the roles of the user who lost access. If it cannot be indexed then, the
+document is deleted and the next run reads the same changes again. A file which others can still read
+but which did not change is deleted as well, and comes back with its next change or the next full walk.
 
 The documents of an incremental configuration have no expiration date, because unchanged files are not
 written again, so "Delete old documents" does not remove them.
@@ -222,7 +224,8 @@ too: `default_permissions` applies, and without it the file is skipped. The skip
 but the file is not stored either, so at the end of a crawl with `incremental=false` its indexed document
 is still removed like that of a deleted file if it has no expiry date or `keep_expires_docs=false`.
 
-Any other failure to fetch permissions is recorded as a failure URL and deletes nothing: the crawl goes on
+Any other failure to fetch permissions is recorded as a failure URL and deletes nothing, except for a file
+which is read once more, as above: the crawl goes on
 and then ends in failure, see [Listings and permissions which cannot be
 read](#listings-and-permissions-which-cannot-be-read). An incremental run then saves no start page token,
 so the next run reads the same changes again, and a full walk that is due repeats on every run, for as long

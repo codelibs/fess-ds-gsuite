@@ -15,16 +15,23 @@
  */
 package org.codelibs.fess.ds.gsuite;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.codelibs.fesen.opensearch.index.query.BoolQueryBuilder;
 import org.codelibs.fesen.opensearch.index.query.QueryBuilder;
 import org.codelibs.fesen.opensearch.index.query.TermQueryBuilder;
+import org.codelibs.fesen.opensearch.index.query.WildcardQueryBuilder;
 import org.codelibs.fess.app.service.FailureUrlService;
+import org.codelibs.fess.crawler.exception.CrawlingAccessException;
 import org.codelibs.fess.ds.callback.IndexUpdateCallback;
 import org.codelibs.fess.entity.DataStoreParams;
 import org.codelibs.fess.exception.DataStoreException;
@@ -40,6 +47,7 @@ import org.codelibs.fess.util.ComponentUtil;
 import org.junit.jupiter.api.Test;
 
 import com.google.api.client.http.HttpRequestInitializer;
+import com.google.api.services.drive.Drive;
 import com.google.api.services.drive.model.Change;
 import com.google.api.services.drive.model.File;
 import com.google.api.services.drive.model.Permission;
@@ -76,6 +84,22 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
     /** The order in which documents were sent, refreshed and deleted. */
     private final List<String> events = new ArrayList<>();
+
+    /** The users whose clients called files.get. */
+    private final List<String> fileReaders = new ArrayList<>();
+
+    /** The number of the send after which the search engine is reported to have failed. */
+    private int failingSend;
+
+    /** The number of the content read which fails. */
+    private int failingRead;
+
+    private int reads;
+
+    private GoogleDriveDataStore dataStore;
+
+    /** Stops the crawl when a document is stored, once the listing has finished. */
+    private CountDownLatch listed;
 
     @Override
     protected String prepareConfigFile() {
@@ -160,6 +184,8 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         /** The client of the only directory user. */
         private FeedClient userClient;
 
+        private CountDownLatch listed;
+
         FeedClient(final MockDriveTransport transport) {
             super(GSuiteClientApiTest.newFastRetryParams(), transport);
             this.transport = transport;
@@ -187,6 +213,9 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             // the feed of a shared drive is empty: only the user scope reports changes here
             if (driveId == null) {
                 feed.forEach(consumer::accept);
+                if (listed != null) {
+                    listed.countDown();
+                }
             }
             return "T-NEXT";
         }
@@ -235,9 +264,24 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
         private final MockDriveTransport transport;
 
+        private List<String> userNames = List.of("a@example.com", "b@example.com");
+
+        private String userName;
+
+        /** Shared with the clients of the users. */
+        private List<String> fileReaders;
+
         ListingClient(final MockDriveTransport transport) {
             super(GSuiteClientApiTest.newFastRetryParams(), transport);
             this.transport = transport;
+        }
+
+        @Override
+        protected Drive.Files.Get newFileGetRequest(final String id) throws IOException {
+            if (fileReaders != null) {
+                fileReaders.add(userName);
+            }
+            return super.newFileGetRequest(id);
         }
 
         @Override
@@ -254,13 +298,15 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
         @Override
         public List<String> listUsers(final String userQuery) {
-            return List.of("a@example.com", "b@example.com");
+            return userNames;
         }
 
         @Override
         public GSuiteClient forUser(final String userEmail) {
             final ListingClient userClient = new ListingClient(transport);
             userClient.setFailureHandler(failureHandler);
+            userClient.userName = userEmail;
+            userClient.fileReaders = fileReaders;
             return userClient;
         }
 
@@ -280,8 +326,8 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             transport.queueJson("{\"startPageToken\":\"T-NEW\"}");
         }
 
-        private void queueChanges() {
-            transport.queueJson("{\"changes\":[],\"newStartPageToken\":\"T-NEXT\"}");
+        private void queueChanges(final String... changes) {
+            transport.queueJson("{\"changes\":[" + String.join(",", changes) + "],\"newStartPageToken\":\"T-NEXT\"}");
         }
 
         private void queueRemoval(final String id) {
@@ -336,11 +382,17 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             @Override
             protected String getFileContents(final GSuiteClient client, final File file, final boolean ignoreError) {
+                if (++reads == failingRead) {
+                    throw new CrawlingAccessException("Failed to export " + file.getId());
+                }
                 return "hello world";
             }
 
             @Override
             protected Object convertValue(final String scriptType, final String template, final Map<String, Object> resultMap) {
+                if ("roles".equals(template)) {
+                    return ((Map<?, ?>) resultMap.get("file")).get("roles");
+                }
                 return template;
             }
         };
@@ -370,6 +422,21 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             @Override
             public void store(final DataStoreParams params, final Map<String, Object> dataMap) {
                 (buffering ? buffer : stored).add(dataMap);
+                if (listed != null) {
+                    try {
+                        listed.await(10, TimeUnit.SECONDS);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    dataStore.stop();
+                }
+            }
+
+            @Override
+            public Throwable getFailure(final String configId) {
+                return failingSend > 0 && events.stream().filter("send"::equals).count() >= failingSend
+                        ? new IllegalStateException("the search engine is down")
+                        : null;
             }
 
             @Override
@@ -391,7 +458,8 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
                 }
             }
         };
-        newDataStore().storeFiles(dataConfig, callback, configMap, paramMap, Map.of("url", "url"), new HashMap<>(), client);
+        dataStore = newDataStore();
+        dataStore.storeFiles(dataConfig, callback, configMap, paramMap, Map.of("url", "url", "role", "roles"), new HashMap<>(), client);
     }
 
     private void crawlAndExpectFailure(final GSuiteClient client, final boolean incremental, final String defaultPermissions) {
@@ -446,23 +514,23 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             crawl(client, true, null);
 
             assertEquals(List.of("send", "refresh"), events);
+            assertEquals(List.of(), client.transport.getRequestedUrls());
+            assertTokensSaved();
         }
     }
 
-    /** The second version would be skipped as a duplicate, so the first one must not stay with its old roles. */
+    /** The second version is skipped as a duplicate, so the file is read once more. */
     @Test
     public void test_fileRemovedAfterItsChangeAndChangedAgainIsReadAgain() {
         registerHelpers();
         buffering = true;
-        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
-            client.add(newSharedFile("f1"));
-            client.remove("f1");
-            client.add(newSharedFile("f1"));
+        try (FeedClient client = changedRemovedAndChanged()) {
+            client.transport.queueJson(fileJson("f1", permissions("a@example.com")));
 
             crawl(client, true, null);
 
-            assertEquals(List.of("send", "refresh", "delete"), events);
-            assertTokensHeld();
+            assertEquals(List.of("send", "refresh", "delete", "send"), events);
+            assertTokensSaved();
         }
     }
 
@@ -474,17 +542,293 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         crawlTarget = GoogleDriveDataStore.TARGET_USERS;
         startPageTokens = "{\"user:a@example.com\":\"T1\"}";
         try (ListingClient client = new ListingClient(new MockDriveTransport())) {
-            client.transport.queueJson("{\"changes\":[{\"fileId\":\"f1\",\"file\":{\"id\":\"f1\",\"name\":\"f1.txt\","
-                    + "\"mimeType\":\"text/plain\",\"size\":\"11\",\"permissions\":[{\"type\":\"user\",\"emailAddress\":"
-                    + "\"a@example.com\"}]}},{\"fileId\":\"f1\",\"removed\":true}],\"newStartPageToken\":\"T-NEXT\"}");
+            client.queueChanges(change("f1", permissions("a@example.com")), removal("f1"));
             client.queueToken();
             client.queueFiles("f1", "");
+            client.transport.queueJson(fileJson("f1", permissions("a@example.com")));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete", "send"), events);
+            assertTokensSaved();
+        }
+    }
+
+    /** The first version was read before the second user lost access, and would keep that user's role. */
+    @Test
+    public void test_fileTakenBackFromAUserIsReadAgainWithoutTheirRole() {
+        registerHelpers();
+        buffering = true;
+        try (ListingClient client = twoUsers()) {
+            client.queueChanges(change("f1", permissions("a@example.com", "b@example.com")));
+            client.queueChanges(removal("f1"));
+            client.transport.queueJson(fileJson("f1", permissions("a@example.com")));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete", "send"), events);
+            assertEquals(List.of("1a@example.com", "1b@example.com"), rolesOf(0));
+            assertEquals(List.of("1a@example.com"), rolesOf(1));
+            // a listing without webViewLink would have indexed another URL, so the earlier one goes by the file ID
+            assertEquals("*f1*", ((WildcardQueryBuilder) ((BoolQueryBuilder) deleteQueries.get(0)).filter().get(1)).value());
+            assertTokensSaved();
+        }
+    }
+
+    /** A user who only views a file is not told its permissions, so the listing users stand for them. */
+    @Test
+    public void test_viewerTakenBackIsNotARoleOfTheNewVersion() {
+        registerHelpers();
+        buffering = true;
+        try (ListingClient client = twoUsers()) {
+            client.queueChanges(change("f1", owner("o@example.com")));
+            client.queueChanges(change("f1", owner("o@example.com")), removal("f1"));
+            client.transport.queueJson(fileJson("f1", owner("o@example.com")));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete", "send"), events);
+            assertEquals(List.of("1a@example.com", "1b@example.com", "1o@example.com"), rolesOf(0));
+            assertEquals(List.of("1a@example.com", "1o@example.com"), rolesOf(1));
+        }
+    }
+
+    @Test
+    public void test_fileIsReadAgainByAUserWhoIsToldItsPermissions() {
+        registerHelpers();
+        buffering = true;
+        try (ListingClient client = twoUsers()) {
+            client.userNames = List.of("a@example.com", "b@example.com", "c@example.com");
+            client.fileReaders = fileReaders;
+            startPageTokens = "{\"user:a@example.com\":\"T1\",\"user:b@example.com\":\"T1\",\"user:c@example.com\":\"T1\"}";
+            client.queueChanges(change("f1", owner("o@example.com")));
+            client.queueChanges(change("f1", permissions("a@example.com", "b@example.com", "c@example.com")));
+            client.queueChanges(removal("f1"));
+            client.transport.queueJson(fileJson("f1", permissions("a@example.com", "b@example.com")));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("b@example.com"), fileReaders);
+            assertEquals(List.of("1a@example.com", "1b@example.com"), rolesOf(stored.size() - 1));
+        }
+    }
+
+    @Test
+    public void test_refusedRereadRemovesTheDocument() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = changedRemovedAndChanged()) {
+            client.queueError(404, "notFound");
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete", "delete"), events);
+            assertTrue(failureUrls.isEmpty());
+            assertTokensSaved();
+        }
+    }
+
+    @Test
+    public void test_failedRereadRemovesTheDocumentAndIsReadInTheNextRun() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = changedRemovedAndChanged()) {
+            client.queueError(500, "backendError");
+            client.queueError(500, "backendError");
+            client.queueError(500, "backendError");
+
+            crawlAndExpectFailure(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete", "delete"), events);
+            assertEquals(List.of("https://drive.google.com/open?id=f1"), failureUrls);
+            assertTokensHeld();
+        }
+    }
+
+    @Test
+    public void test_fileFoundInTheTrashWhenReadAgainIsRemoved() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = changedRemovedAndChanged()) {
+            client.transport.queueJson(fileJson("f1", permissions("a@example.com") + ",\"trashed\":true"));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete", "delete"), events);
+            assertEquals(1, stored.size());
+            assertTokensSaved();
+        }
+    }
+
+    @Test
+    public void test_fileNotIndexedWhenReadAgainIsRemoved() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = changedRemovedAndChanged()) {
+            client.transport.queueJson(fileJson("f1", permissions("a@example.com")).replace("\"11\"", "\"20000000\""));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete", "delete"), events);
+            assertEquals(1, stored.size());
+            assertTokensHeld();
+        }
+    }
+
+    /** The earlier document is gone by then, so the next run has to read the file again. */
+    @Test
+    public void test_failedExportOfTheNewVersionIsReadInTheNextRun() {
+        registerHelpers();
+        buffering = true;
+        failingRead = 2;
+        try (FeedClient client = changedRemovedAndChanged()) {
+            client.transport.queueJson(fileJson("f1", permissions("a@example.com")));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete", "delete"), events);
+            assertEquals(1, failureUrls.size());
+            assertTokensHeld();
+        }
+    }
+
+    @Test
+    public void test_fileRefusedToOneUserIsReadByAnother() {
+        registerHelpers();
+        buffering = true;
+        try (ListingClient client = twoUsers()) {
+            client.userNames = List.of("a@example.com", "b@example.com", "c@example.com");
+            client.fileReaders = fileReaders;
+            startPageTokens = "{\"user:a@example.com\":\"T1\",\"user:b@example.com\":\"T1\",\"user:c@example.com\":\"T1\"}";
+            client.queueChanges(change("f1", permissions("a@example.com", "b@example.com", "c@example.com")));
+            client.queueChanges(removal("f1"));
+            client.queueChanges(change("f1", permissions("c@example.com")));
+            client.queueError(404, "notFound");
+            client.transport.queueJson(fileJson("f1", permissions("c@example.com")));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("a@example.com", "c@example.com"), fileReaders);
+            assertEquals(List.of("1c@example.com"), rolesOf(stored.size() - 1));
+            assertTokensSaved();
+        }
+    }
+
+    /** The drive permissions read before the removal are not used again. */
+    @Test
+    public void test_drivePermissionsAreListedAgainForTheNewVersion() {
+        registerHelpers();
+        buffering = true;
+        final String drive = ",\"driveId\":\"D9\",\"parents\":[\"D9\"]";
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            final File file = newFile("f1").setDriveId("D9").setParents(List.of("D9"));
+            client.add(file);
+            client.remove("f1");
+            client.add(file);
+            client.transport.queueJson("{" + permissions("a@example.com", "b@example.com").substring(1) + "}");
+            client.transport.queueJson(fileJson("f1", drive));
+            client.transport.queueJson("{" + permissions("a@example.com").substring(1) + "}");
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete", "send"), events);
+            assertEquals(List.of("1a@example.com", "1b@example.com"), rolesOf(0));
+            assertEquals(List.of("1a@example.com"), rolesOf(1));
+        }
+    }
+
+    @Test
+    public void test_dueFullWalkReadsAgainAFileTakenBackFromALaterUser() {
+        registerHelpers();
+        buffering = true;
+        fullWalkDue = true;
+        try (ListingClient client = twoUsers()) {
+            client.queueToken();
+            client.queueChanges();
+            client.queueFiles("f1", "");
+            client.queueToken();
+            client.queueRemoval("f1");
+            client.transport.queueJson("{\"files\":[]}");
+            client.transport.queueJson(fileJson("f1", permissions("a@example.com")));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete", "send"), events);
+            assertTokensSaved();
+        }
+    }
+
+    @Test
+    public void test_failedSendOfTheNewVersionRemovesTheDocument() {
+        registerHelpers();
+        buffering = true;
+        failingSend = 2;
+        try (FeedClient client = changedRemovedAndChanged()) {
+            client.transport.queueJson(fileJson("f1", permissions("a@example.com")));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete", "send", "delete"), events);
+            assertTokensHeld();
+        }
+    }
+
+    @Test
+    public void test_stoppedCrawlRemovesTheDocumentWithoutReadingIt() {
+        registerHelpers();
+        buffering = true;
+        listed = new CountDownLatch(1);
+        try (FeedClient client = changedRemovedAndChanged()) {
+            client.listed = listed;
 
             crawl(client, true, null);
 
             assertEquals(List.of("send", "refresh", "delete"), events);
+            assertEquals(List.of(), client.transport.getRequestedUrls());
             assertTokensHeld();
         }
+    }
+
+    private FeedClient changedRemovedAndChanged() {
+        final FeedClient client = new FeedClient(new MockDriveTransport());
+        client.add(newSharedFile("f1"));
+        client.remove("f1");
+        client.add(newSharedFile("f1"));
+        return client;
+    }
+
+    /** Two users with a change feed each. */
+    private ListingClient twoUsers() {
+        crawlTarget = GoogleDriveDataStore.TARGET_USERS;
+        startPageTokens = "{\"user:a@example.com\":\"T1\",\"user:b@example.com\":\"T1\"}";
+        return new ListingClient(new MockDriveTransport());
+    }
+
+    private List<String> rolesOf(final int index) {
+        return ((List<?>) stored.get(index).get("role")).stream().map(String::valueOf).sorted().toList();
+    }
+
+    private static String fileJson(final String id, final String more) {
+        return "{\"id\":\"" + id + "\",\"name\":\"" + id + ".txt\",\"mimeType\":\"text/plain\",\"size\":\"11\","
+                + "\"webViewLink\":\"https://docs.google.com/document/d/" + id + "/edit\"" + more + "}";
+    }
+
+    private static String permissions(final String... emails) {
+        return ",\"permissions\":["
+                + Stream.of(emails).map(email -> "{\"type\":\"user\",\"emailAddress\":\"" + email + "\"}").collect(Collectors.joining(","))
+                + "]";
+    }
+
+    private static String owner(final String email) {
+        return ",\"owners\":[{\"emailAddress\":\"" + email + "\"}]";
+    }
+
+    private static String change(final String id, final String more) {
+        return "{\"fileId\":\"" + id + "\",\"file\":" + fileJson(id, more) + "}";
+    }
+
+    private static String removal(final String id) {
+        return "{\"fileId\":\"" + id + "\",\"removed\":true}";
     }
 
     /** A full walk lists the trash too: there is nothing to read again for such an entry. */
@@ -1260,11 +1604,14 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             client.queueToken();
             client.queueRemoval("f1");
             client.queueFiles("f2", "");
+            // f1 was listed before its removal was read, so it is read once more
+            client.transport.queueJson(fileJson("f1", permissions("a@example.com")));
 
             crawl(client, true, null);
 
-            assertTrue(deleteQueries.isEmpty());
-            assertEquals(2, stored.size());
+            // the earlier document goes before the file is stored again
+            assertEquals(1, deleteQueries.size());
+            assertEquals(3, stored.size());
         }
     }
 

@@ -783,6 +783,23 @@ public class GSuiteClient implements AutoCloseable {
     }
 
     /**
+     * Returns a file as it is now, with the fields a listing reads.
+     *
+     * @param id The file ID.
+     * @return The file.
+     * @throws DataStoreException if the request failed.
+     */
+    public File getFile(final String id) {
+        // a projection written for files.list cannot be passed on
+        final String fields = isNestableFileProjection(fileFields) ? fileFields : WILDCARD_FILE_FIELDS;
+        try {
+            return executeWithRetry(describeTarget("files.get(" + id + ")"), () -> newFileGetRequest(id).setFields(fields).execute());
+        } catch (final IOException e) {
+            throw new DataStoreException("Failed to get " + id + ".", e);
+        }
+    }
+
+    /**
      * Enumerates every shared drive of the domain, following pagination.
      * <p>
      * Requires the caller to be impersonating a Google Workspace domain administrator: the request

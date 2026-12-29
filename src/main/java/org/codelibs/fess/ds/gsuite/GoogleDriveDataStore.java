@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -28,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -174,14 +176,17 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     /** Config map key holding the {@link Removal}s of the run, keyed by file ID. */
     private static final String REMOVALS = "removals";
 
-    /** Config map key holding, for each file ID, the scopes that reported the file as it is now. */
+    /** Config map key holding, for each file ID, the last report of each scope which has the file as it is now. */
     private static final String LIVE_SCOPES = "live_scopes";
+
+    /** Config map key holding, for each file ID, the reports of the full listings which have it. No removal comes from them. */
+    private static final String LISTED = "listed";
+
+    /** Config map key holding the {@link LiveReport}s of the run, each only once. */
+    private static final String KNOWN_REPORTS = "known_reports";
 
     /** Config map key holding the IDs of the files whose documents were handed to the callback. */
     private static final String STORED_FILE_IDS = "stored_file_ids";
-
-    /** The scope recorded for a full listing, which no removal can come from. */
-    private static final Object LISTING_SCOPE = "listing";
 
     /** Parameter key that enables incremental crawling. */
     protected static final String INCREMENTAL = "incremental";
@@ -719,7 +724,12 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         configMap.put(LISTING_USERS, new ConcurrentHashMap<String, Set<String>>());
         // removed changes wait until every scope is read
         configMap.put(REMOVALS, new LinkedHashMap<String, Removal>());
-        configMap.put(LIVE_SCOPES, new HashMap<String, Set<Object>>());
+        if (state != null) {
+            // only a change feed takes a file back, so no other crawl has to remember who has one
+            configMap.put(LIVE_SCOPES, new HashMap<String, Map<Object, LiveReport>>());
+            configMap.put(LISTED, new HashMap<String, List<LiveReport>>());
+            configMap.put(KNOWN_REPORTS, new HashMap<LiveReport, LiveReport>());
+        }
         configMap.put(STORED_FILE_IDS, ConcurrentHashMap.newKeySet());
         // A listing the client could not finish must not disappear: the crawl goes on, but the
         // operator has to find the failure in the log and in the failure URL list.
@@ -763,7 +773,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             }
             executorService.shutdown();
             final boolean drained = executorService.awaitTermination(getThreadPoolTimeoutSeconds(paramMap), TimeUnit.SECONDS);
-            applyRemovals(dataConfig, callback, configMap, paramMap, getReplacedFileIds(dataConfig, callback, configMap));
+            applyRemovals(dataConfig, callback, configMap, paramMap, readAgain(dataConfig, callback, configMap, paramMap, scriptMap,
+                    defaultDataMap, getReplacedFileIds(dataConfig, callback, configMap), alive && drained));
             if (state != null) {
                 if (alive && drained && holdTokens.get()) {
                     logger.warn("Some permissions could not be fetched or applied, or some documents could not be deleted, so the "
@@ -818,11 +829,10 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     private Set<String> getReplacedFileIds(final DataConfig dataConfig, final IndexUpdateCallback callback,
             final Map<String, Object> configMap) {
         final Map<String, Removal> removals = (Map<String, Removal>) configMap.get(REMOVALS);
-        final Map<String, Set<Object>> liveScopes = (Map<String, Set<Object>>) configMap.get(LIVE_SCOPES);
         final Set<String> storedFileIds = (Set<String>) configMap.get(STORED_FILE_IDS);
         final Set<String> fileIds = removals.keySet()
                 .stream()
-                .filter(id -> storedFileIds.contains(id) && !liveScopes.getOrDefault(id, Set.of()).isEmpty())
+                .filter(id -> storedFileIds.contains(id) && !reportsOf(configMap, id).isEmpty())
                 .collect(Collectors.toSet());
         if (removals.keySet().stream().noneMatch(storedFileIds::contains)) {
             return fileIds;
@@ -831,6 +841,135 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         commitDocuments(callback);
         refreshDocuments();
         return callback.getFailure(dataConfig.getConfigId()) == null ? fileIds : Set.of();
+    }
+
+    /**
+     * Reads once more the files which were taken back from a scope after a version of them had been
+     * read, and are still reported by another one. That version may carry the roles of the user who
+     * lost access, and a later report of the file in the same run was skipped as a duplicate.
+     *
+     * @param dataConfig The data configuration.
+     * @param callback The callback to index the files.
+     * @param configMap The configuration map.
+     * @param paramMap The parameters for the data store.
+     * @param scriptMap The script map.
+     * @param defaultDataMap The default data map.
+     * @param fileIds The file IDs whose removal is to be dropped.
+     * @param complete Whether the crawl ran to its end, so that the files can be read.
+     * @return The file IDs whose removal is still dropped: not the ones which could not be indexed again.
+     */
+    @SuppressWarnings("unchecked")
+    private Set<String> readAgain(final DataConfig dataConfig, final IndexUpdateCallback callback, final Map<String, Object> configMap,
+            final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
+            final Set<String> fileIds, final boolean complete) {
+        final Map<String, Removal> removals = (Map<String, Removal>) configMap.get(REMOVALS);
+        final Set<String> outdatedIds = fileIds.stream().filter(id -> removals.get(id).outdated).collect(Collectors.toSet());
+        if (outdatedIds.isEmpty()) {
+            return fileIds;
+        }
+        final Set<String> keptFileIds = new HashSet<>(fileIds);
+        keptFileIds.removeAll(outdatedIds);
+        if (!complete) {
+            return keptFileIds;
+        }
+        final Set<String> storedFileIds = (Set<String>) configMap.get(STORED_FILE_IDS);
+        // the permissions of drives and folders read before the removals may be stale
+        configMap.put(PERMISSION_RESOLVERS, new ConcurrentHashMap<GSuiteClient, DrivePermissionResolver>());
+        outdatedIds.forEach(fileId -> {
+            // the new version can have another URL, and then it would not replace the earlier document
+            deleteFileById(dataConfig, configMap, fileId);
+            storedFileIds.remove(fileId);
+            readFileAgain(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, fileId);
+        });
+        commitDocuments(callback);
+        if (callback.getFailure(dataConfig.getConfigId()) == null) {
+            outdatedIds.stream().filter(storedFileIds::contains).forEach(keptFileIds::add);
+        }
+        return keptFileIds;
+    }
+
+    /**
+     * Returns the reports of the scopes which have a file.
+     *
+     * @param configMap The configuration map.
+     * @param fileId The file ID.
+     * @return The reports.
+     */
+    @SuppressWarnings("unchecked")
+    private List<LiveReport> reportsOf(final Map<String, Object> configMap, final String fileId) {
+        final List<LiveReport> reports =
+                new ArrayList<>(((Map<String, List<LiveReport>>) configMap.get(LISTED)).getOrDefault(fileId, List.of()));
+        reports.addAll(((Map<String, Map<Object, LiveReport>>) configMap.get(LIVE_SCOPES)).getOrDefault(fileId, Map.of()).values());
+        return reports;
+    }
+
+    /**
+     * Reads one file with the client of a scope which reports it, and indexes it.
+     *
+     * @param dataConfig The data configuration.
+     * @param callback The callback to index the file.
+     * @param configMap The configuration map.
+     * @param paramMap The parameters for the data store.
+     * @param scriptMap The script map.
+     * @param defaultDataMap The default data map.
+     * @param fileId The file ID.
+     */
+    @SuppressWarnings("unchecked")
+    private void readFileAgain(final DataConfig dataConfig, final IndexUpdateCallback callback, final Map<String, Object> configMap,
+            final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
+            final String fileId) {
+        // those which were told the permissions of the file can read them again
+        final List<GSuiteClient> clients = new ArrayList<>(reportsOf(configMap, fileId).stream()
+                .sorted(Comparator.comparing(report -> !report.carriesAcl()))
+                .map(LiveReport::client)
+                .distinct()
+                .toList());
+        while (!clients.isEmpty()) {
+            final GSuiteClient client = clients.get(0);
+            final File file;
+            try {
+                file = client.getFile(fileId);
+            } catch (final Exception e) {
+                if (DrivePermissionResolver.isAccessRefused(e)) {
+                    // this one lost access too, and another one may still have it
+                    clients.remove(0);
+                    continue;
+                }
+                logger.warn("Failed to read {} again.", fileId, e);
+                ComponentUtil.getComponent(FailureUrlService.class)
+                        .store(dataConfig, e.getClass().getCanonicalName(), getFallbackUrl(fileId), e);
+                markIncomplete(configMap);
+                return;
+            }
+            if (Boolean.TRUE.equals(file.getTrashed())) {
+                return;
+            }
+            final Map<String, Set<String>> listingUsers = (Map<String, Set<String>>) configMap.get(LISTING_USERS);
+            final Map<GSuiteClient, String> users = (Map<GSuiteClient, String>) configMap.get(USERS_OF_CLIENTS);
+            final Set<String> userEmails =
+                    clients.stream().map(users::get).filter(Objects::nonNull).collect(Collectors.toCollection(LinkedHashSet::new));
+            if (carriesAcl(file) || userEmails.isEmpty()) {
+                listingUsers.remove(fileId);
+            } else {
+                listingUsers.put(fileId, userEmails);
+            }
+            processFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, file);
+            if (!((Set<String>) configMap.get(STORED_FILE_IDS)).contains(fileId)) {
+                // the earlier document is gone, so the next run has to read the same changes
+                holdStartPageTokens(configMap);
+            }
+            return;
+        }
+    }
+
+    /**
+     * Returns whether a report of a file says who can read it: its permissions, or its shared drive.
+     *
+     * @param file The file.
+     * @return true if it does.
+     */
+    private boolean carriesAcl(final File file) {
+        return StringUtil.isNotBlank(file.getDriveId()) || file.getPermissions() != null && !file.getPermissions().isEmpty();
     }
 
     /**
@@ -871,31 +1010,53 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     }
 
     /**
-     * Records that a scope reported a file as readable now. A report which follows a taken back one is
-     * refused: it would be skipped as a duplicate, so the older version is deleted and the start page
-     * tokens are held for the next run to read the file again.
+     * Records that a change feed has a file as it is now.
      *
      * @param configMap The configuration map.
      * @param file The file.
-     * @param scope The scope.
-     * @return false when the file must not be submitted.
+     * @param client The client which reported it.
+     * @param scope The scope of the feed, which can take the file back.
      */
     @SuppressWarnings("unchecked")
-    private boolean recordLiveFile(final Map<String, Object> configMap, final File file, final Object scope) {
-        if (isOutdated(configMap, file.getId())) {
-            // a trashed entry of a listing does not bring the file back, so there is nothing to read again
-            if (!Boolean.TRUE.equals(file.getTrashed())) {
-                if (logger.isDebugEnabled()) {
-                    logger.debug("Holding the start page tokens to read {} again: it was taken back and is reported again.", file.getId());
-                }
-                holdStartPageTokens(configMap);
-            }
-            return false;
+    private void recordLiveFile(final Map<String, Object> configMap, final File file, final GSuiteClient client, final Object scope) {
+        final LiveReport report = liveReport(configMap, file, client);
+        if (report != null) {
+            ((Map<String, Map<Object, LiveReport>>) configMap.get(LIVE_SCOPES)).computeIfAbsent(file.getId(), id -> new LinkedHashMap<>())
+                    .put(scope, report);
         }
-        if (file.getId() != null && !Boolean.TRUE.equals(file.getTrashed()) && configMap.get(LIVE_SCOPES) instanceof final Map<?, ?> map) {
-            ((Map<String, Set<Object>>) map).computeIfAbsent(file.getId(), id -> new HashSet<>()).add(scope);
+    }
+
+    /**
+     * Records that a full listing has a file.
+     *
+     * @param configMap The configuration map.
+     * @param file The file.
+     * @param client The client which listed it.
+     */
+    @SuppressWarnings("unchecked")
+    private void recordListedFile(final Map<String, Object> configMap, final File file, final GSuiteClient client) {
+        final LiveReport report = liveReport(configMap, file, client);
+        if (report != null) {
+            ((Map<String, List<LiveReport>>) configMap.get(LISTED)).computeIfAbsent(file.getId(), id -> new ArrayList<>(1)).add(report);
         }
-        return true;
+    }
+
+    /**
+     * Returns the report of a file by a client.
+     *
+     * @param configMap The configuration map.
+     * @param file The file.
+     * @param client The client.
+     * @return The report, or null when there is nothing to remember: the file is in the trash, or no removal can come.
+     */
+    @SuppressWarnings("unchecked")
+    private LiveReport liveReport(final Map<String, Object> configMap, final File file, final GSuiteClient client) {
+        if (file.getId() == null || Boolean.TRUE.equals(file.getTrashed())
+                || !(configMap.get(KNOWN_REPORTS) instanceof final Map<?, ?> known)) {
+            return null;
+        }
+        // one instance for a client and kind, as many files share it
+        return ((Map<LiveReport, LiveReport>) known).computeIfAbsent(new LiveReport(client, carriesAcl(file)), report -> report);
     }
 
     /**
@@ -915,9 +1076,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     private void submitListedFile(final DataConfig dataConfig, final IndexUpdateCallback callback, final Map<String, Object> configMap,
             final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
             final GSuiteClient client, final ExecutorService executorService, final Set<String> crawledFileIds, final File file) {
-        if (recordLiveFile(configMap, file, LISTING_SCOPE)) {
-            submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file);
-        }
+        recordListedFile(configMap, file, client);
+        submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file);
     }
 
     /**
@@ -1445,10 +1605,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 }
                 return;
             }
-            if (recordLiveFile(configMap, file, scope)) {
-                submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds,
-                        file);
-            }
+            recordLiveFile(configMap, file, client, scope);
+            submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file);
         };
     }
 
@@ -1465,28 +1623,29 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     private boolean deferRemoval(final Map<String, Object> configMap, final Change change, final Object scope) {
         final String fileId = change.getFileId();
         if (StringUtil.isBlank(fileId) || !(configMap.get(REMOVALS) instanceof final Map<?, ?> removals)
-                || !(configMap.get(LIVE_SCOPES) instanceof final Map<?, ?> liveScopes)) {
+                || !(configMap.get(LIVE_SCOPES) instanceof final Map<?, ?> liveScopes)
+                || !(configMap.get(LISTED) instanceof final Map<?, ?> listed)) {
             return false;
         }
-        final Set<Object> live = (Set<Object>) liveScopes.get(fileId);
-        boolean outdated = false;
+        final Map<Object, LiveReport> live = (Map<Object, LiveReport>) liveScopes.get(fileId);
         if (Boolean.TRUE.equals(change.getRemoved())) {
-            outdated = live != null && live.remove(scope);
-        } else if (live == null) {
+            if (live != null) {
+                live.remove(scope);
+            }
+        } else if (live == null && !listed.containsKey(fileId)) {
             return false;
         } else {
             // the trash holds the file for every scope
-            outdated = !live.isEmpty();
-            live.clear();
+            if (live != null) {
+                live.clear();
+            }
+            listed.remove(fileId);
         }
+        // a version read before the removal may carry the roles of whoever lost access
+        final boolean outdated = configMap.get(CRAWLED_FILE_IDS) instanceof final Set<?> crawled && crawled.contains(fileId)
+                || configMap.get(UNSHARED_FILES) instanceof final Map<?, ?> unshared && unshared.containsKey(fileId);
         ((Map<String, Removal>) removals).computeIfAbsent(fileId, id -> new Removal(change.getFile())).outdated |= outdated;
         return true;
-    }
-
-    /** Returns whether a scope took back its report of a file, so the version submitted for it is outdated. */
-    private boolean isOutdated(final Map<String, Object> configMap, final String fileId) {
-        return configMap.get(REMOVALS) instanceof final Map<?, ?> removals && removals.get(fileId) instanceof final Removal removal
-                && removal.outdated;
     }
 
     /**
@@ -2306,6 +2465,10 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             }
             return StringUtil.EMPTY;
         }
+    }
+
+    /** The last report of a file by one scope: its client, and whether it said who can read the file. */
+    private record LiveReport(GSuiteClient client, boolean carriesAcl) {
     }
 
     /** The removed changes of one file. */
