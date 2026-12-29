@@ -193,7 +193,10 @@ A change to the permissions of a shared drive or a folder is not reported for th
 The crawl therefore walks everything again when the last full walk started at least
 `full_walk_interval_hours` (default `23`, so a daily schedule walks everything each time) ago, and such a
 change takes up to that long to apply to search results. `0` turns the periodic walk off. The first
-incremental run after an upgrade from 15.10 or earlier walks everything.
+incremental run after an upgrade from 15.10 or earlier walks everything. Before such a walk lists a drive or
+a user, it removes the documents of the files which the change feed reports as deleted or no longer readable
+since the last run. A full walk, like a crawl with `incremental=false`, also lists and indexes the files in the
+trash; add `trashed=false` to `query` to leave them out.
 
 A file whose permissions resolve to nothing is also removed from the index if this data config indexed
 it earlier, in a full crawl as well as an incremental one. So is a file whose own permissions Drive
@@ -222,9 +225,14 @@ failed crawl needs Fess 15.11 or later. A document with an expiry date, which a 
 by default, still expires while the failure lasts if it is not read again.
 
 An incremental run takes no new start page token for a shared drive or a user that it did not list
-completely, while the others move on to their new tokens. The next run lists that one in full again, or, if
-the listing stood in for a change feed that failed, reads that feed again from the old token. A full walk
-that is due discards the old tokens first, and with them the deletions that were not read.
+completely, while the others move on to their new tokens. The next run lists that one in full again if it
+has no token, and otherwise reads its change feed again from the old one.
+
+A full walk that is due keeps the old token of a drive or a user whose change feed it cannot read, so that
+the removals are read again. If Drive rejects the feed for good (a `400`, `404` or `410`, or a `403` that is
+not a rate limit or quota error) and the listing works, a new token is taken instead and those removals are
+lost; run the configuration once with `incremental=false` to drop their documents. When the walk of a drive or
+a user which had a token fails the run, the full walk is due again on the next run.
 
 A shared drive or a user whose `files.list` is refused on its first page (a `404`, or a `403` that is not
 a rate limit or quota error) is left out instead: it is recorded as a failure URL, and the crawl can

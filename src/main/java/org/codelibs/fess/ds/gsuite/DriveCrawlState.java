@@ -69,6 +69,12 @@ public class DriveCrawlState {
     /** The scope key to start page token map. */
     protected final Map<String, String> tokens = new LinkedHashMap<>();
 
+    /** The tokens a due full walk discarded, from which its removals are read. Never persisted as such. */
+    protected final Map<String, String> previousTokens = new LinkedHashMap<>();
+
+    /** The last full walk before the one {@link #startFullWalk()} started. */
+    protected Long previousLastFullWalk;
+
     /** The hash of the crawl scope configuration of the previous run. */
     protected String signature;
 
@@ -157,6 +163,32 @@ public class DriveCrawlState {
             tokens.clear();
             dirty = true;
         }
+    }
+
+    /**
+     * Drops every token for a due full walk, keeping them as the previous tokens.
+     */
+    public void startFullWalk() {
+        previousLastFullWalk = lastFullWalk;
+        previousTokens.putAll(tokens);
+        clearTokens();
+    }
+
+    /**
+     * Leaves the walk {@link #startFullWalk()} started due for the next run.
+     */
+    public void repeatFullWalk() {
+        lastFullWalk = previousLastFullWalk;
+    }
+
+    /**
+     * Returns the token {@link #startFullWalk()} dropped for a scope.
+     *
+     * @param scopeKey The scope key.
+     * @return The token, or null when there is none.
+     */
+    public String getPreviousToken(final String scopeKey) {
+        return previousTokens.get(scopeKey);
     }
 
     /**

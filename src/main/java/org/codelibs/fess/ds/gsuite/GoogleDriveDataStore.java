@@ -33,6 +33,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
@@ -153,6 +154,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
 
     /** Config map key holding the {@link ListingTally} of the run. */
     private static final String LISTING_TALLY = "listing_tally";
+
+    /** Config map key holding the IDs of the files listed or submitted in the run. */
+    private static final String CRAWLED_FILE_IDS = "crawled_file_ids";
 
     /** Parameter key that enables incremental crawling. */
     protected static final String INCREMENTAL = "incremental";
@@ -640,7 +644,11 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * document could not be deleted or a request to index documents failed: an advanced token would
      * silently skip the changes that never reached the index. A shared drive or a user that was not
      * listed completely gets no new token, and the other tokens advance: without a token it is
-     * listed in full again, and with the token of a feed that failed the feed is read again.
+     * listed in full again, and with a token its feed is read again.
+     * </p>
+     * <p>
+     * A due full walk applies the removals each feed reports since its token before it lists the
+     * scope, see {@link #walkAfterRemovals}.
      * </p>
      * <p>
      * An incomplete listing and a failed permission lookup also end the run with a
@@ -692,6 +700,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         });
         // A file shared with several users shows up once per viewpoint, so index it once.
         final Set<String> crawledFileIds = ConcurrentHashMap.newKeySet();
+        configMap.put(CRAWLED_FILE_IDS, crawledFileIds);
         final ExecutorService executorService = newFixedThreadPool(Integer.parseInt(paramMap.getAsString(NUMBER_OF_THREADS, "1")));
         try {
             if (TARGET_LEGACY.equals(crawlTarget)) {
@@ -861,7 +870,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             // a permission change on a shared drive or a folder reports no change for the files that
             // inherit it, so only reading every file again brings their roles up to date
             logger.info("Crawling every scope in full to bring the permissions of unchanged files up to date.");
-            state.clearTokens();
+            state.startFullWalk();
         }
         state.setSignature(signature);
         if (!state.hasTokens()) {
@@ -1057,6 +1066,11 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         }
         final String pageToken = state.getToken(scopeKey);
         if (StringUtil.isBlank(pageToken)) {
+            final String previousToken = state.getPreviousToken(scopeKey);
+            if (StringUtil.isNotBlank(previousToken)) {
+                walkAfterRemovals(configMap, client, state, scopeKey, driveId, previousToken, changeConsumer, fullCrawl);
+                return;
+            }
             logger.info("No start page token for {}. Crawling it fully and taking a token for the next run.", scopeKey);
             crawlFullyAndAnchor(configMap, client, state, scopeKey, driveId, fullCrawl);
             return;
@@ -1078,6 +1092,78 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 state.putToken(scopeKey, pageToken);
             }
         }
+    }
+
+    /**
+     * Walks a scope of a due full walk. No listing reports a deletion, so the removals the change
+     * feed holds since the previous token are applied first. The rest of the feed is left to the
+     * listing.
+     * <p>
+     * The previous token stays when no new one was anchored, or when the feed could not be read, so
+     * that the removals are read again. A token Drive rejects for good is given up once a new one is
+     * anchored. When the walk of the scope fails the run, the full walk stays due: the next run would
+     * otherwise read only the feed from the previous token.
+     * </p>
+     *
+     * @param configMap The configuration map.
+     * @param client The GSuiteClient bound to this scope.
+     * @param state The persisted crawl state.
+     * @param scopeKey The scope key of this scope.
+     * @param driveId The shared drive id, or null for a user scope.
+     * @param previousToken The token of this scope before the walk.
+     * @param changeConsumer The consumer applied to each removal.
+     * @param fullCrawl The full listing of this scope.
+     */
+    private void walkAfterRemovals(final Map<String, Object> configMap, final GSuiteClient client, final DriveCrawlState state,
+            final String scopeKey, final String driveId, final String previousToken, final Consumer<Change> changeConsumer,
+            final Runnable fullCrawl) {
+        final Set<?> crawledFileIds = (Set<?>) configMap.get(CRAWLED_FILE_IDS);
+        final AtomicReference<Exception> feedFailure = new AtomicReference<>();
+        // inside the listing, so that the new token is taken first and no removal falls between the two
+        crawlFullyAndAnchor(configMap, client, state, scopeKey, driveId, () -> {
+            try {
+                client.getChanges(previousToken, driveId, change -> {
+                    // a file another drive or user has listed in this run is still there
+                    if (isDeletion(change) && (change.getFileId() == null || !crawledFileIds.contains(change.getFileId()))) {
+                        changeConsumer.accept(change);
+                    }
+                });
+            } catch (final Exception e) {
+                logger.warn("Failed to read the removals of {}.", scopeKey, e);
+                feedFailure.set(e);
+            }
+            fullCrawl.run();
+        });
+        final Exception failure = feedFailure.get();
+        if (state.getToken(scopeKey) == null) {
+            state.putToken(scopeKey, previousToken);
+            // a refused drive or user does not fail the run, and would keep the walk due for good
+            if (configMap.get(INCOMPLETE_CRAWL) instanceof final AtomicBoolean incomplete && incomplete.get()) {
+                state.repeatFullWalk();
+            }
+        } else if (failure != null) {
+            if (isRejectedFeed(failure)) {
+                logger.warn("Drive rejects the change feed of {}, so its removals are not applied. Run this configuration once with "
+                        + "{}=false to drop the documents of removed files.", scopeKey, INCREMENTAL);
+            } else {
+                state.putToken(scopeKey, previousToken);
+            }
+        }
+    }
+
+    /**
+     * Returns whether Drive rejected a change feed in a way that asking again with the same token
+     * would not change.
+     *
+     * @param e The failure of the feed.
+     * @return true for a refusal, or a 400 or 410 that Drive reported.
+     */
+    private boolean isRejectedFeed(final Exception e) {
+        if (DrivePermissionResolver.isAccessRefused(e)) {
+            return true;
+        }
+        return e.getCause() instanceof final GoogleJsonResponseException response && response.getDetails() != null
+                && (response.getStatusCode() == 400 || response.getStatusCode() == 410);
     }
 
     /**
