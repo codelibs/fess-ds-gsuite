@@ -804,10 +804,10 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     }
 
     /**
-     * Returns the files that lost access in one scope but are still reported by another one, and whose
-     * documents were replaced in this run. Their removal must not delete the new document. Without a
-     * new document, the earlier one may still carry the roles of the user who lost access, so it is
-     * deleted.
+     * Returns the removed files which some scope still reports as readable, the last report of each
+     * scope counting, and whose documents were replaced in this run. Their removal must not delete the
+     * new document. Without a new document, the earlier one may still carry the roles of the user who
+     * lost access, so it is deleted.
      *
      * @param dataConfig The data configuration.
      * @param callback The callback to index the files.
@@ -820,11 +820,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         final Map<String, Removal> removals = (Map<String, Removal>) configMap.get(REMOVALS);
         final Map<String, Set<Object>> liveScopes = (Map<String, Set<Object>>) configMap.get(LIVE_SCOPES);
         final Set<String> storedFileIds = (Set<String>) configMap.get(STORED_FILE_IDS);
-        final Set<String> fileIds = removals.entrySet()
+        final Set<String> fileIds = removals.keySet()
                 .stream()
-                .filter(e -> storedFileIds.contains(e.getKey())
-                        && !e.getValue().scopes.containsAll(liveScopes.getOrDefault(e.getKey(), Set.of())))
-                .map(Map.Entry::getKey)
+                .filter(id -> storedFileIds.contains(id) && !liveScopes.getOrDefault(id, Set.of()).isEmpty())
                 .collect(Collectors.toSet());
         if (removals.keySet().stream().noneMatch(storedFileIds::contains)) {
             return fileIds;
@@ -1437,21 +1435,33 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     }
 
     /**
-     * Holds back a removed change until every scope is read.
+     * Holds back a removed change until every scope is read. So is the trashing of a file which this
+     * run has reported as readable, because its document may not be sent yet.
      *
      * @param configMap The configuration map.
-     * @param change The change.
+     * @param change The change, a removal or a trashed file.
      * @param scope The scope that reported it.
      * @return true when the change is held back.
      */
     @SuppressWarnings("unchecked")
     private boolean deferRemoval(final Map<String, Object> configMap, final Change change, final Object scope) {
         final String fileId = change.getFileId();
-        if (!Boolean.TRUE.equals(change.getRemoved()) || StringUtil.isBlank(fileId)
-                || !(configMap.get(REMOVALS) instanceof final Map<?, ?> removals)) {
+        if (StringUtil.isBlank(fileId) || !(configMap.get(REMOVALS) instanceof final Map<?, ?> removals)
+                || !(configMap.get(LIVE_SCOPES) instanceof final Map<?, ?> liveScopes)) {
             return false;
         }
-        ((Map<String, Removal>) removals).computeIfAbsent(fileId, id -> new Removal(change.getFile())).scopes.add(scope);
+        final Set<Object> live = (Set<Object>) liveScopes.get(fileId);
+        if (Boolean.TRUE.equals(change.getRemoved())) {
+            if (live != null) {
+                live.remove(scope);
+            }
+        } else if (live == null) {
+            return false;
+        } else {
+            // the trash holds the file for every scope
+            live.clear();
+        }
+        ((Map<String, Removal>) removals).computeIfAbsent(fileId, id -> new Removal(change.getFile()));
         return true;
     }
 
@@ -2279,8 +2289,6 @@ public class GoogleDriveDataStore extends AbstractDataStore {
 
         /** The file as the change describes it, usually null. */
         private final File file;
-
-        private final Set<Object> scopes = new HashSet<>();
 
         private Removal(final File file) {
             this.file = file;

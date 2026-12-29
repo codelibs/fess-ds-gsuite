@@ -220,6 +220,10 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             feed.add(new Change().setFileId(id).setRemoved(true));
         }
 
+        private void trash(final File file) {
+            add(file.setTrashed(true));
+        }
+
         private void queueError(final int status, final String reason) {
             transport.queue(status, "application/json; charset=UTF-8",
                     "{\"error\":{\"code\":" + status + ",\"errors\":[{\"reason\":\"" + reason + "\"}],\"message\":\"" + reason + "\"}}");
@@ -301,6 +305,10 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
                 .setMimeType("text/plain")
                 .setWebViewLink("https://docs.google.com/document/d/" + id + "/edit")
                 .setSize(Long.valueOf(11L));
+    }
+
+    private static File newSharedFile(final String id) {
+        return newFile(id).setPermissions(List.of(new Permission().setType("user").setEmailAddress("a@example.com")));
     }
 
     private GoogleDriveDataStore newDataStore() {
@@ -417,12 +425,55 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         registerHelpers();
         buffering = true;
         try (FeedClient client = new FeedClient(new MockDriveTransport())) {
-            client.add(newFile("f1").setPermissions(List.of(new Permission().setType("user").setEmailAddress("a@example.com"))));
+            client.add(newSharedFile("f1"));
             client.remove("f1");
 
             crawl(client, true, null);
 
             assertEquals(List.of("send", "refresh", "delete"), events);
+        }
+    }
+
+    /** The last report of a scope counts. */
+    @Test
+    public void test_fileRemovedAndThenChangedIsKept() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.remove("f1");
+            client.add(newSharedFile("f1"));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh"), events);
+        }
+    }
+
+    @Test
+    public void test_fileChangedAndThenTrashedIsSentBeforeItIsDeleted() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newSharedFile("f1"));
+            client.trash(newSharedFile("f1"));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete"), events);
+        }
+    }
+
+    @Test
+    public void test_fileTrashedAndThenRestoredIsKept() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.trash(newSharedFile("f1"));
+            client.add(newSharedFile("f1"));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("delete", "send"), events);
         }
     }
 
