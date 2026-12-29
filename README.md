@@ -204,7 +204,15 @@ A change to the permissions of a shared drive or a folder is not reported for th
 The crawl therefore walks everything again when the last full walk started at least
 `full_walk_interval_hours` (default `23`, so a daily schedule walks everything each time) ago, and such a
 change takes up to that long to apply to search results. `0` turns the periodic walk off. The first
-incremental run after an upgrade from 15.10 or earlier walks everything.
+incremental run after an upgrade from 15.10 or earlier walks everything. Such a walk also removes the
+documents of the files which the change feed reports as deleted or no longer readable since the last run, in
+the same way as above. A full walk, like a crawl with `incremental=false`, also lists and indexes the files in the
+trash. To leave them out, add `trashed=false` to `query` and run the configuration once with
+`incremental=false`, which removes those already indexed.
+
+A change of `crawl_target`, `impersonate_user`, `user_query`, `query`, `corpora` or `spaces` discards the
+tokens, and everything is walked without reading the change feeds. Removals not applied yet are then lost; run
+the configuration once with `incremental=false` to drop their documents.
 
 A file whose permissions resolve to nothing is also removed from the index if this data config indexed
 it earlier, in a full crawl as well as an incremental one. So is a file whose own permissions Drive
@@ -233,9 +241,19 @@ failed crawl needs Fess 15.11 or later. A document with an expiry date, which a 
 by default, still expires while the failure lasts if it is not read again.
 
 An incremental run takes no new start page token for a shared drive or a user that it did not list
-completely, while the others move on to their new tokens. The next run lists that one in full again, or, if
-the listing stood in for a change feed that failed, reads that feed again from the old token. A full walk
-that is due discards the old tokens first, and with them the deletions that were not read.
+completely, while the others move on to their new tokens. The next run lists that one in full again. When
+this happens in a full walk which was due, its old token is kept under a `removals:` key in
+`start_page_tokens`, and the removals since then are applied in the run which lists it. If the listing stood in for a
+change feed that failed, the next run reads that feed again from the old token instead.
+
+A change feed that cannot be read also keeps its old token when the listing works, so that the removals are
+read again. If Drive rejects the feed for good (a `400`, `404` or `410`, or a `403` that is not a rate limit or
+quota error), a new token is taken instead and those removals are lost; run the configuration once with
+`incremental=false` to drop their documents.
+
+An old token is read again later. If a file has moved to another drive or user in the meantime, this can remove
+its document until the next full walk or the next change to the file, and again on later runs for as long as the
+old token is kept.
 
 A shared drive or a user whose `files.list` is refused on its first page (a `404`, or a `403` that is not
 a rate limit or quota error) is left out instead: it is recorded as a failure URL, and the crawl can

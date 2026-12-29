@@ -625,7 +625,8 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
     }
 
     /**
-     * A change feed failure discards the stored token and resynchronizes the scope from scratch.
+     * A change feed failure resynchronizes the scope from scratch and keeps the token, because the
+     * listing does not report the deletions of the feed.
      */
     @Test
     public void test_storeFiles_changeFeedFailureFallsBackToAFullCrawl() {
@@ -639,7 +640,7 @@ public class GoogleDriveChangeHandlingTest extends UnitDsTestCase {
 
             assertEquals(List.of("getChanges", "getStartPageToken", "getFiles"), client.calls);
             assertEquals(1, dataStore.processedIds.size());
-            assertEquals("T-NEW", dataStore.crawlState.getToken("user:legacy"));
+            assertEquals("T1", dataStore.crawlState.getToken("user:legacy"));
         } finally {
             client.close();
         }
