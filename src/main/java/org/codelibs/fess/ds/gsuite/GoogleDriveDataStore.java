@@ -24,6 +24,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -68,6 +69,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.api.client.googleapis.json.GoogleJsonResponseException;
 import com.google.api.services.drive.model.Change;
 import com.google.api.services.drive.model.File;
+import com.google.api.services.drive.model.User;
 
 /**
  * DataStore for Google Drive.
@@ -153,6 +155,15 @@ public class GoogleDriveDataStore extends AbstractDataStore {
 
     /** Config map key holding the {@link ListingTally} of the run. */
     private static final String LISTING_TALLY = "listing_tally";
+
+    /** Config map key holding the email address of the user each impersonating client acts as. */
+    private static final String USERS_OF_CLIENTS = "users_of_clients";
+
+    /** Config map key holding the {@link UnsharedFile}s of the run, keyed by file ID. */
+    private static final String UNSHARED_FILES = "unshared_files";
+
+    /** Config map key holding the users who listed a file that no listing showed the permissions of. */
+    private static final String LISTING_USERS = "listing_users";
 
     /** Parameter key that enables incremental crawling. */
     protected static final String INCREMENTAL = "incremental";
@@ -678,6 +689,11 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         configMap.put(INCOMPLETE_CRAWL, incomplete);
         final ListingTally tally = new ListingTally();
         configMap.put(LISTING_TALLY, tally);
+        // the files of a My Drive whose permissions the listing users are not given
+        final Map<String, UnsharedFile> unsharedFiles = new LinkedHashMap<>();
+        configMap.put(USERS_OF_CLIENTS, new HashMap<GSuiteClient, String>());
+        configMap.put(UNSHARED_FILES, unsharedFiles);
+        configMap.put(LISTING_USERS, new ConcurrentHashMap<String, Set<String>>());
         // A listing the client could not finish must not disappear: the crawl goes on, but the
         // operator has to find the failure in the log and in the failure URL list.
         client.setFailureHandler((target, e) -> {
@@ -706,6 +722,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                     crawlUsers(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService,
                             crawledFileIds, state);
                 }
+                submitUnsharedFiles(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, executorService, crawledFileIds,
+                        unsharedFiles);
             }
             if (logger.isDebugEnabled()) {
                 logger.debug("Shutting down thread executor.");
@@ -1026,6 +1044,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final GSuiteClient userClient = client.forUser(userEmail);
             // forUser rebuilds the client from the parameters, so the projection is set again here.
             userClient.setFileFields(getFileFieldProjection(paramMap));
+            registerUserClient(configMap, userClient, userEmail);
             storeScope(configMap, userClient, state, DriveCrawlState.userScopeKey(userEmail), null,
                     newChangeConsumer(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, userClient, executorService,
                             crawledFileIds),
@@ -1368,6 +1387,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             return;
         }
         final String fileId = file.getId();
+        if (deferUnsharedFile(configMap, client, crawledFileIds, file)) {
+            return;
+        }
         if (StringUtil.isNotBlank(fileId) && !crawledFileIds.add(fileId)) {
             if (logger.isDebugEnabled()) {
                 logger.debug("Skipped a duplicated file: {}", fileId);
@@ -1375,6 +1397,83 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             return;
         }
         executorService.execute(() -> processFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, file));
+    }
+
+    /**
+     * Remembers which user an impersonating client acts as.
+     *
+     * @param configMap The configuration map.
+     * @param client The client bound to the user.
+     * @param userEmail The email address of the user.
+     */
+    @SuppressWarnings("unchecked")
+    private void registerUserClient(final Map<String, Object> configMap, final GSuiteClient client, final String userEmail) {
+        if (configMap.get(USERS_OF_CLIENTS) instanceof final Map<?, ?> users) {
+            ((Map<GSuiteClient, String>) users).put(client, userEmail);
+        }
+    }
+
+    /**
+     * Holds back the copy of a My Drive file that a user sees without its permissions. Drive gives
+     * them only to a user who can share the file, so indexing this copy would leave the file to its
+     * owners, and the copy of a user who can share it would then be skipped as a duplicate. Items of
+     * shared drives never carry them and are resolved through the drive.
+     * <p>
+     * Only the thread that lists calls this.
+     * </p>
+     *
+     * @param configMap The configuration map.
+     * @param client The client that produced the file.
+     * @param crawledFileIds The file IDs already submitted.
+     * @param file The file.
+     * @return true when the file is not to be submitted now.
+     */
+    @SuppressWarnings("unchecked")
+    private boolean deferUnsharedFile(final Map<String, Object> configMap, final GSuiteClient client, final Set<String> crawledFileIds,
+            final File file) {
+        final String fileId = file.getId();
+        if (StringUtil.isBlank(fileId) || !(configMap.get(UNSHARED_FILES) instanceof final Map<?, ?> map)) {
+            return false;
+        }
+        final Map<String, UnsharedFile> unsharedFiles = (Map<String, UnsharedFile>) map;
+        final String userEmail = ((Map<GSuiteClient, String>) configMap.get(USERS_OF_CLIENTS)).get(client);
+        if (userEmail == null || StringUtil.isNotBlank(file.getDriveId())
+                || file.getPermissions() != null && !file.getPermissions().isEmpty()) {
+            unsharedFiles.remove(fileId);
+            return false;
+        }
+        if (!crawledFileIds.contains(fileId)) {
+            unsharedFiles.computeIfAbsent(fileId, id -> new UnsharedFile(file, client)).users.add(userEmail);
+        }
+        return true;
+    }
+
+    /**
+     * Submits the files whose permissions no user was given, once every user has been read. Their
+     * readers are the owners and the users who listed them.
+     *
+     * @param dataConfig The data configuration.
+     * @param callback The callback to index the files.
+     * @param configMap The configuration map.
+     * @param paramMap The parameters for the data store.
+     * @param scriptMap The script map.
+     * @param defaultDataMap The default data map.
+     * @param executorService The executor that runs the per-file work.
+     * @param crawledFileIds The file IDs already submitted.
+     * @param unsharedFiles The files held back.
+     */
+    @SuppressWarnings("unchecked")
+    private void submitUnsharedFiles(final DataConfig dataConfig, final IndexUpdateCallback callback, final Map<String, Object> configMap,
+            final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
+            final ExecutorService executorService, final Set<String> crawledFileIds, final Map<String, UnsharedFile> unsharedFiles) {
+        final Map<String, Set<String>> listingUsers = (Map<String, Set<String>>) configMap.get(LISTING_USERS);
+        unsharedFiles.forEach((fileId, unshared) -> {
+            if (alive && crawledFileIds.add(fileId)) {
+                listingUsers.put(fileId, unshared.users);
+                executorService.execute(() -> processFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap,
+                        unshared.client, unshared.file));
+            }
+        });
     }
 
     /**
@@ -1722,7 +1821,17 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      */
     protected List<String> getFilePermissions(final Map<String, Object> configMap, final DataStoreParams paramMap,
             final GSuiteClient client, final File file) {
-        final List<String> permissions = new ArrayList<>(getPermissionResolver(configMap, client, paramMap).resolve(file));
+        final DrivePermissionResolver resolver = getPermissionResolver(configMap, client, paramMap);
+        final List<String> permissions = new ArrayList<>(resolver.resolve(file));
+        if (file.getId() != null && configMap.get(LISTING_USERS) instanceof final Map<?, ?> listingUsers
+                && listingUsers.get(file.getId()) instanceof final Set<?> userEmails) {
+            for (final Object userEmail : userEmails) {
+                final String role = resolver.toRole(new User().setEmailAddress((String) userEmail));
+                if (StringUtil.isNotBlank(role) && !permissions.contains(role)) {
+                    permissions.add(role);
+                }
+            }
+        }
         if (!permissions.isEmpty()) {
             return permissions;
         }
@@ -1905,6 +2014,22 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 logger.warn("Failed to get contents: {}. {}", file.getName(), e.getMessage());
             }
             return StringUtil.EMPTY;
+        }
+    }
+
+    /** A My Drive file that was only listed without its permissions. */
+    private static final class UnsharedFile {
+
+        private final File file;
+
+        /** The client of the first user who listed the file. */
+        private final GSuiteClient client;
+
+        private final Set<String> users = new LinkedHashSet<>();
+
+        private UnsharedFile(final File file, final GSuiteClient client) {
+            this.file = file;
+            this.client = client;
         }
     }
 
