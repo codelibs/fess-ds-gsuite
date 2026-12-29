@@ -466,6 +466,27 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         }
     }
 
+    /** A listing by another user is no different from a second change: it would be skipped as a duplicate. */
+    @Test
+    public void test_fileRemovedAfterItsChangeAndListedByAnotherUserIsReadAgain() {
+        registerHelpers();
+        buffering = true;
+        crawlTarget = GoogleDriveDataStore.TARGET_USERS;
+        startPageTokens = "{\"user:a@example.com\":\"T1\"}";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.transport.queueJson("{\"changes\":[{\"fileId\":\"f1\",\"file\":{\"id\":\"f1\",\"name\":\"f1.txt\","
+                    + "\"mimeType\":\"text/plain\",\"size\":\"11\",\"permissions\":[{\"type\":\"user\",\"emailAddress\":"
+                    + "\"a@example.com\"}]}},{\"fileId\":\"f1\",\"removed\":true}],\"newStartPageToken\":\"T-NEXT\"}");
+            client.queueToken();
+            client.queueFiles("f1", "");
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete"), events);
+            assertTokensHeld();
+        }
+    }
+
     @Test
     public void test_fileChangedAndThenTrashedIsSentBeforeItIsDeleted() {
         registerHelpers();

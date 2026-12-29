@@ -871,17 +871,25 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     }
 
     /**
-     * Records that a scope reported a file as readable now.
+     * Records that a scope reported a file as readable now. A report which follows a taken back one is
+     * refused: it would be skipped as a duplicate, so the older version is deleted and the start page
+     * tokens are held for the next run to read the file again.
      *
      * @param configMap The configuration map.
      * @param file The file.
      * @param scope The scope.
+     * @return false when the file must not be submitted.
      */
     @SuppressWarnings("unchecked")
-    private void recordLiveFile(final Map<String, Object> configMap, final File file, final Object scope) {
+    private boolean recordLiveFile(final Map<String, Object> configMap, final File file, final Object scope) {
+        if (isOutdated(configMap, file.getId())) {
+            holdStartPageTokens(configMap);
+            return false;
+        }
         if (file.getId() != null && !Boolean.TRUE.equals(file.getTrashed()) && configMap.get(LIVE_SCOPES) instanceof final Map<?, ?> map) {
             ((Map<String, Set<Object>>) map).computeIfAbsent(file.getId(), id -> new HashSet<>()).add(scope);
         }
+        return true;
     }
 
     /**
@@ -901,8 +909,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     private void submitListedFile(final DataConfig dataConfig, final IndexUpdateCallback callback, final Map<String, Object> configMap,
             final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
             final GSuiteClient client, final ExecutorService executorService, final Set<String> crawledFileIds, final File file) {
-        recordLiveFile(configMap, file, LISTING_SCOPE);
-        submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file);
+        if (recordLiveFile(configMap, file, LISTING_SCOPE)) {
+            submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file);
+        }
     }
 
     /**
@@ -1429,13 +1438,10 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 }
                 return;
             }
-            if (isOutdated(configMap, file.getId())) {
-                // this version would be skipped as a duplicate: delete the older one and read the feed again
-                holdStartPageTokens(configMap);
-                return;
+            if (recordLiveFile(configMap, file, scope)) {
+                submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds,
+                        file);
             }
-            recordLiveFile(configMap, file, scope);
-            submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file);
         };
     }
 
