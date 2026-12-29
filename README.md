@@ -194,8 +194,9 @@ in the shared drives of your domain are read from the feed of each drive (`share
 
 A change feed reports a file as removed also when only that user lost access to it. Such a removal
 deletes the document unless, in the same run, another user or shared drive reports the file as it is
-now and it is indexed again. A file which others can still read but which did not change is deleted as
-well, and comes back with its next change or the next full walk.
+now and it is indexed again. If that report was read before the removal, the file is read once more, so
+that the document does not keep the roles of the user who lost access. A file which others can still read
+but which did not change is deleted as well, and comes back with its next change or the next full walk.
 
 The documents of an incremental configuration have no expiration date, because unchanged files are not
 written again, so "Delete old documents" does not remove them.

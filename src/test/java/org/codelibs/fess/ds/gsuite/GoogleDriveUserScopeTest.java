@@ -15,6 +15,8 @@
  */
 package org.codelibs.fess.ds.gsuite;
 
+import java.util.stream.Stream;
+import java.util.Objects;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -204,6 +206,17 @@ public class GoogleDriveUserScopeTest extends UnitDsTestCase {
         public void getFiles(final String q, final String corpora, final String spaces, final String fields,
                 final Consumer<File> consumer) {
             listings.getOrDefault(user, List.of()).forEach(consumer);
+        }
+
+        /** The file as this user's feed or listing has it. */
+        @Override
+        public File getFile(final String id) {
+            return Stream
+                    .concat(feeds.getOrDefault(user, List.of()).stream().map(Change::getFile).filter(Objects::nonNull),
+                            listings.getOrDefault(user, List.of()).stream())
+                    .filter(file -> id.equals(file.getId()))
+                    .findFirst()
+                    .orElseThrow();
         }
 
         private UsersClient lists(final String userEmail, final File... files) {
@@ -402,7 +415,9 @@ public class GoogleDriveUserScopeTest extends UnitDsTestCase {
         crawlFeeds(List.of(changed(sharerCopy("f1", "a@example.com"))), List.of(removed("f1")));
 
         assertTrue(deleteQueries.isEmpty());
-        assertStoredOnce(OWNER, "a@example.com");
+        // read once before the removal and once after it
+        assertEquals(2, storedRoles.size());
+        assertEquals(Set.of(role(OWNER), role("a@example.com")), Set.copyOf(storedRoles.get(1)));
     }
 
     @Test

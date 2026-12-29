@@ -160,6 +160,33 @@ public class GSuiteClientApiTest extends UnitDsTestCase {
     }
 
     @Test
+    public void test_getFile_readsTheConfiguredFields() {
+        final MockDriveTransport transport = new MockDriveTransport();
+        transport.queueJson("{\"id\":\"F1\",\"name\":\"a.txt\"}");
+        try (GSuiteClient client = newClient(newParams(), transport)) {
+            client.setFileFields("id,name,trashed");
+            assertEquals("a.txt", client.getFile("F1").getName());
+            final String url = URLDecoder.decode(transport.getRequestedUrls().get(0), StandardCharsets.UTF_8);
+            assertTrue(url, url.contains("/drive/v3/files/F1?"));
+            assertTrue(url, url.contains("fields=id,name,trashed"));
+            assertTrue(url, url.contains("supportsAllDrives=true"));
+        }
+    }
+
+    /** A projection written for files.list cannot be passed to files.get. */
+    @Test
+    public void test_getFile_readsEveryFieldForAListProjection() {
+        final MockDriveTransport transport = new MockDriveTransport();
+        transport.queueJson("{\"id\":\"F1\"}");
+        try (GSuiteClient client = newClient(newParams(), transport)) {
+            client.setFileFields("nextPageToken,files(id)");
+            client.getFile("F1");
+            final String url = URLDecoder.decode(transport.getRequestedUrls().get(0), StandardCharsets.UTF_8);
+            assertTrue(url, url.contains("fields=*"));
+        }
+    }
+
+    @Test
     public void test_getPermissions_withoutDomainAdminAccess() {
         final MockDriveTransport transport = new MockDriveTransport();
         transport.queueJson(
