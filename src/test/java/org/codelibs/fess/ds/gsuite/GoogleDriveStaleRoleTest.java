@@ -31,6 +31,7 @@ import org.codelibs.fesen.opensearch.index.query.QueryBuilder;
 import org.codelibs.fesen.opensearch.index.query.TermQueryBuilder;
 import org.codelibs.fesen.opensearch.index.query.WildcardQueryBuilder;
 import org.codelibs.fess.app.service.FailureUrlService;
+import org.codelibs.fess.crawler.exception.CrawlingAccessException;
 import org.codelibs.fess.ds.callback.IndexUpdateCallback;
 import org.codelibs.fess.entity.DataStoreParams;
 import org.codelibs.fess.exception.DataStoreException;
@@ -89,6 +90,11 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
     /** The number of the send after which the search engine is reported to have failed. */
     private int failingSend;
+
+    /** The number of the content read which fails. */
+    private int failingRead;
+
+    private int reads;
 
     private GoogleDriveDataStore dataStore;
 
@@ -376,6 +382,9 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             @Override
             protected String getFileContents(final GSuiteClient client, final File file, final boolean ignoreError) {
+                if (++reads == failingRead) {
+                    throw new CrawlingAccessException("Failed to export " + file.getId());
+                }
                 return "hello world";
             }
 
@@ -662,6 +671,45 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             assertEquals(List.of("send", "refresh", "delete", "delete"), events);
             assertEquals(1, stored.size());
+            assertTokensHeld();
+        }
+    }
+
+    /** The earlier document is gone by then, so the next run has to read the file again. */
+    @Test
+    public void test_failedExportOfTheNewVersionIsReadInTheNextRun() {
+        registerHelpers();
+        buffering = true;
+        failingRead = 2;
+        try (FeedClient client = changedRemovedAndChanged()) {
+            client.transport.queueJson(fileJson("f1", permissions("a@example.com")));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete", "delete"), events);
+            assertEquals(1, failureUrls.size());
+            assertTokensHeld();
+        }
+    }
+
+    @Test
+    public void test_fileRefusedToOneUserIsReadByAnother() {
+        registerHelpers();
+        buffering = true;
+        try (ListingClient client = twoUsers()) {
+            client.userNames = List.of("a@example.com", "b@example.com", "c@example.com");
+            client.fileReaders = fileReaders;
+            startPageTokens = "{\"user:a@example.com\":\"T1\",\"user:b@example.com\":\"T1\",\"user:c@example.com\":\"T1\"}";
+            client.queueChanges(change("f1", permissions("a@example.com", "b@example.com", "c@example.com")));
+            client.queueChanges(removal("f1"));
+            client.queueChanges(change("f1", permissions("c@example.com")));
+            client.queueError(404, "notFound");
+            client.transport.queueJson(fileJson("f1", permissions("c@example.com")));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("a@example.com", "c@example.com"), fileReaders);
+            assertEquals(List.of("1c@example.com"), rolesOf(stored.size() - 1));
             assertTokensSaved();
         }
     }
