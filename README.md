@@ -128,6 +128,12 @@ the shared drive, the item gets only its direct permissions. When that leaves no
 Limitations: a direct share on a folder between the folder with limited access and the file is not picked
 up, and a changed restriction applies to search results only after the next full crawl.
 
+With `users` or `both`, Drive gives the permissions of a My Drive file only to a user who can share it,
+so the roles are taken from the copy of such a user. A file that no crawled user can share gets its
+owners and the crawled users who listed it; readers through a group, a domain or anyone with the link
+are not known for it. In an incremental crawl, only the users whose change feeds report the file count,
+until the next full walk.
+
 #### Performance
 
 | Parameter | Default | Description |
@@ -185,6 +191,11 @@ change feed position between runs; leave both to the plugin.
 The change feed of a user does not include shared drive items, like the full listing of a user. Changes
 in the shared drives of your domain are read from the feed of each drive (`shared_drives` and `both`);
 `legacy` reads shared drive items from its own feed.
+
+A change feed reports a file as removed also when only that user lost access to it. Such a removal
+deletes the document unless, in the same run, another user or shared drive reports the file as it is
+now and it is indexed again. A file which others can still read but which did not change is deleted as
+well, and comes back with its next change or the next full walk.
 
 The documents of an incremental configuration have no expiration date, because unchanged files are not
 written again, so "Delete old documents" does not remove them.
