@@ -60,6 +60,10 @@ public class GoogleDriveUserScopeTest extends UnitDsTestCase {
 
     private String crawlTarget = GoogleDriveDataStore.TARGET_USERS;
 
+    private Throwable indexingFailure;
+
+    private String startPageTokens = "{\"user:a@example.com\":\"T1\",\"user:b@example.com\":\"T1\"}";
+
     @Override
     protected String prepareConfigFile() {
         return "test_app.xml";
@@ -261,10 +265,9 @@ public class GoogleDriveUserScopeTest extends UnitDsTestCase {
         final DataStoreParams paramMap = GSuiteClientApiTest.newFastRetryParams();
         paramMap.put(GoogleDriveDataStore.CRAWL_TARGET, crawlTarget);
         if (incremental) {
-            dataConfig.setHandlerParameter(
-                    "incremental=true\nstart_page_tokens=" + "{\"user:a@example.com\":\"T1\",\"user:b@example.com\":\"T1\"}\n"
-                            + DriveCrawlState.CRAWL_SIGNATURE + "=" + new GoogleDriveDataStore().buildCrawlSignature(paramMap) + "\n"
-                            + DriveCrawlState.LAST_FULL_WALK + "=" + System.currentTimeMillis());
+            dataConfig.setHandlerParameter("incremental=true\nstart_page_tokens=" + startPageTokens + "\n" + DriveCrawlState.CRAWL_SIGNATURE
+                    + "=" + new GoogleDriveDataStore().buildCrawlSignature(paramMap) + "\n" + DriveCrawlState.LAST_FULL_WALK + "="
+                    + System.currentTimeMillis());
         }
         final Map<String, Object> configMap = new HashMap<>();
         configMap.put(GoogleDriveDataStore.CRAWL_TARGET, crawlTarget);
@@ -288,6 +291,11 @@ public class GoogleDriveUserScopeTest extends UnitDsTestCase {
             @Override
             public long getExecuteTime() {
                 return 0L;
+            }
+
+            @Override
+            public Throwable getFailure(final String configId) {
+                return indexingFailure;
             }
 
             @Override
@@ -349,5 +357,97 @@ public class GoogleDriveUserScopeTest extends UnitDsTestCase {
 
             assertStoredOnce(OWNER, "a@example.com", "b@example.com");
         }
+    }
+
+    private static Change removed(final String id) {
+        return new Change().setFileId(id).setRemoved(Boolean.TRUE);
+    }
+
+    private static Change changed(final File file) {
+        return new Change().setFileId(file.getId()).setFile(file);
+    }
+
+    private void crawlFeeds(final List<Change> first, final List<Change> second) {
+        registerHelpers();
+        try (UsersClient client = new UsersClient("a@example.com", "b@example.com")) {
+            client.feeds.put("a@example.com", first);
+            client.feeds.put("b@example.com", second);
+            crawl(client, true);
+        }
+    }
+
+    @Test
+    public void test_removedChangeDeletesTheDocument() {
+        crawlFeeds(List.of(removed("f1")), List.of());
+
+        assertEquals(1, deleteQueries.size());
+    }
+
+    /** One user lost access, and another one reports the file as it is now. */
+    @Test
+    public void test_removedChangeKeepsAFileThatAnotherUserReportsAsChanged() {
+        crawlFeeds(List.of(removed("f1")), List.of(changed(sharerCopy("f1", "b@example.com"))));
+
+        assertTrue(deleteQueries.isEmpty());
+        assertStoredOnce(OWNER, "b@example.com");
+    }
+
+    @Test
+    public void test_removedChangeAfterTheChangeOfAnotherUserKeepsTheFile() {
+        crawlFeeds(List.of(changed(sharerCopy("f1", "a@example.com"))), List.of(removed("f1")));
+
+        assertTrue(deleteQueries.isEmpty());
+        assertStoredOnce(OWNER, "a@example.com");
+    }
+
+    @Test
+    public void test_removedChangeKeepsAFileThatOnlyAViewerReportsAsChanged() {
+        crawlFeeds(List.of(removed("f1")), List.of(changed(newFile("f1"))));
+
+        assertTrue(deleteQueries.isEmpty());
+        assertStoredOnce(OWNER, "b@example.com");
+    }
+
+    /** The old document may still name the user who lost access. */
+    @Test
+    public void test_removedChangeDeletesAFileThatCouldNotBeStoredAgain() {
+        crawlFeeds(List.of(removed("f1")), List.of(changed(sharerCopy("f1", "b@example.com").setSize(Long.valueOf(100000000L)))));
+
+        assertEquals(1, deleteQueries.size());
+        assertTrue(storedRoles.isEmpty());
+    }
+
+    @Test
+    public void test_removedChangeDeletesAFileThatAnotherUserReportsAsTrashed() {
+        crawlFeeds(List.of(removed("f1")), List.of(changed(sharerCopy("f1", "b@example.com").setTrashed(Boolean.TRUE))));
+
+        assertEquals(2, deleteQueries.size());
+        assertTrue(storedRoles.isEmpty());
+    }
+
+    /** A new document that could not be sent leaves the earlier one, so it has to be removed. */
+    @Test
+    public void test_removedChangeDeletesTheDocumentWhenIndexingFails() {
+        indexingFailure = new IllegalStateException("search engine is down");
+
+        crawlFeeds(List.of(removed("f1")), List.of(changed(sharerCopy("f1", "b@example.com"))));
+
+        assertEquals(1, deleteQueries.size());
+    }
+
+    /** A file listed in full by one user is visible now, whatever the feed of another one says. */
+    @Test
+    public void test_removedChangeKeepsAFileThatAnotherUserLists() {
+        registerHelpers();
+        startPageTokens = "{\"user:a@example.com\":\"T1\"}";
+        try (UsersClient client =
+                new UsersClient("a@example.com", "b@example.com").lists("b@example.com", sharerCopy("f1", "b@example.com"))) {
+            client.feeds.put("a@example.com", List.of(removed("f1")));
+
+            crawl(client, true);
+        }
+
+        assertTrue(deleteQueries.isEmpty());
+        assertStoredOnce(OWNER, "b@example.com");
     }
 }

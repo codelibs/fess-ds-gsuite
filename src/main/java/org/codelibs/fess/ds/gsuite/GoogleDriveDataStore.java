@@ -22,6 +22,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -35,6 +36,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.apache.logging.log4j.LogManager;
@@ -164,6 +166,18 @@ public class GoogleDriveDataStore extends AbstractDataStore {
 
     /** Config map key holding the users who listed a file that no listing showed the permissions of. */
     private static final String LISTING_USERS = "listing_users";
+
+    /** Config map key holding the {@link Removal}s of the run, keyed by file ID. */
+    private static final String REMOVALS = "removals";
+
+    /** Config map key holding, for each file ID, the scopes that reported the file as it is now. */
+    private static final String LIVE_SCOPES = "live_scopes";
+
+    /** Config map key holding the IDs of the files whose documents were handed to the callback. */
+    private static final String STORED_FILE_IDS = "stored_file_ids";
+
+    /** The scope recorded for a full listing, which no removal can come from. */
+    private static final Object LISTING_SCOPE = "listing";
 
     /** Parameter key that enables incremental crawling. */
     protected static final String INCREMENTAL = "incremental";
@@ -694,6 +708,10 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         configMap.put(USERS_OF_CLIENTS, new HashMap<GSuiteClient, String>());
         configMap.put(UNSHARED_FILES, unsharedFiles);
         configMap.put(LISTING_USERS, new ConcurrentHashMap<String, Set<String>>());
+        // removed changes wait until every scope is read
+        configMap.put(REMOVALS, new LinkedHashMap<String, Removal>());
+        configMap.put(LIVE_SCOPES, new HashMap<String, Set<Object>>());
+        configMap.put(STORED_FILE_IDS, ConcurrentHashMap.newKeySet());
         // A listing the client could not finish must not disappear: the crawl goes on, but the
         // operator has to find the failure in the log and in the failure URL list.
         client.setFailureHandler((target, e) -> {
@@ -735,6 +753,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             }
             executorService.shutdown();
             final boolean drained = executorService.awaitTermination(getThreadPoolTimeoutSeconds(paramMap), TimeUnit.SECONDS);
+            applyRemovals(dataConfig, callback, configMap, paramMap, getReplacedFileIds(dataConfig, callback, configMap));
             if (state != null) {
                 if (alive && drained && holdTokens.get()) {
                     logger.warn("Some permissions could not be fetched or applied, or some documents could not be deleted, so the "
@@ -769,7 +788,100 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             throw new InterruptedRuntimeException(e);
         } finally {
             executorService.shutdownNow();
+            // a crawl that failed on the way must still delete: a later full walk reports no removal
+            applyRemovals(dataConfig, callback, configMap, paramMap, Set.of());
         }
+    }
+
+    /**
+     * Returns the files that lost access in one scope but are still reported by another one, and whose
+     * documents were replaced in this run. Their removal must not delete the new document. Without a
+     * new document, the earlier one may still carry the roles of the user who lost access, so it is
+     * deleted.
+     *
+     * @param dataConfig The data configuration.
+     * @param callback The callback to index the files.
+     * @param configMap The configuration map.
+     * @return The file IDs whose removal is dropped.
+     */
+    @SuppressWarnings("unchecked")
+    private Set<String> getReplacedFileIds(final DataConfig dataConfig, final IndexUpdateCallback callback,
+            final Map<String, Object> configMap) {
+        final Map<String, Removal> removals = (Map<String, Removal>) configMap.get(REMOVALS);
+        final Map<String, Set<Object>> liveScopes = (Map<String, Set<Object>>) configMap.get(LIVE_SCOPES);
+        final Set<String> storedFileIds = (Set<String>) configMap.get(STORED_FILE_IDS);
+        final Set<String> fileIds = removals.entrySet()
+                .stream()
+                .filter(e -> storedFileIds.contains(e.getKey())
+                        && !e.getValue().scopes.containsAll(liveScopes.getOrDefault(e.getKey(), Set.of())))
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toSet());
+        if (fileIds.isEmpty()) {
+            return fileIds;
+        }
+        // the earlier document stays until the new one is sent
+        commitDocuments(callback);
+        return callback.getFailure(dataConfig.getConfigId()) == null ? fileIds : Set.of();
+    }
+
+    /**
+     * Deletes the documents of the removed changes of this run. Each one is applied once.
+     *
+     * @param dataConfig The data configuration.
+     * @param callback The callback to index the files.
+     * @param configMap The configuration map.
+     * @param paramMap The parameters for the data store.
+     * @param keptFileIds The file IDs whose documents stay.
+     */
+    @SuppressWarnings("unchecked")
+    private void applyRemovals(final DataConfig dataConfig, final IndexUpdateCallback callback, final Map<String, Object> configMap,
+            final DataStoreParams paramMap, final Set<String> keptFileIds) {
+        final Map<String, Removal> removals = (Map<String, Removal>) configMap.get(REMOVALS);
+        removals.forEach((fileId, removal) -> {
+            if (!keptFileIds.contains(fileId)) {
+                if (removal.file != null) {
+                    deleteFile(dataConfig, configMap, paramMap, removal.file);
+                } else {
+                    deleteFileById(dataConfig, configMap, fileId);
+                }
+            }
+        });
+        removals.clear();
+    }
+
+    /**
+     * Records that a scope reported a file as readable now.
+     *
+     * @param configMap The configuration map.
+     * @param file The file.
+     * @param scope The scope.
+     */
+    @SuppressWarnings("unchecked")
+    private void recordLiveFile(final Map<String, Object> configMap, final File file, final Object scope) {
+        if (file.getId() != null && !Boolean.TRUE.equals(file.getTrashed()) && configMap.get(LIVE_SCOPES) instanceof final Map<?, ?> map) {
+            ((Map<String, Set<Object>>) map).computeIfAbsent(file.getId(), id -> new HashSet<>()).add(scope);
+        }
+    }
+
+    /**
+     * Submits a file of a full listing.
+     *
+     * @param dataConfig The data configuration.
+     * @param callback The callback to index the file.
+     * @param configMap The configuration map.
+     * @param paramMap The parameters for the data store.
+     * @param scriptMap The script map.
+     * @param defaultDataMap The default data map.
+     * @param client The client that produced the file.
+     * @param executorService The executor that runs the per-file work.
+     * @param crawledFileIds The file IDs already submitted.
+     * @param file The file.
+     */
+    private void submitListedFile(final DataConfig dataConfig, final IndexUpdateCallback callback, final Map<String, Object> configMap,
+            final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
+            final GSuiteClient client, final ExecutorService executorService, final Set<String> crawledFileIds, final File file) {
+        recordLiveFile(configMap, file, LISTING_SCOPE);
+        submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file);
     }
 
     /**
@@ -970,7 +1082,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         storeScope(configMap, client, state, DriveCrawlState.userScopeKey(TARGET_LEGACY), null,
                 newChangeConsumer(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService,
                         crawledFileIds),
-                () -> client.getFiles(query, corpora, spaces, fields, file -> submitFile(dataConfig, callback, configMap, paramMap,
+                () -> client.getFiles(query, corpora, spaces, fields, file -> submitListedFile(dataConfig, callback, configMap, paramMap,
                         scriptMap, defaultDataMap, client, executorService, crawledFileIds, file)));
     }
 
@@ -994,8 +1106,6 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final DriveCrawlState state) {
         final String query = paramMap.getAsString("query");
         final String fields = buildFileFields(paramMap);
-        final Consumer<Change> changeConsumer = newChangeConsumer(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap,
-                client, executorService, crawledFileIds);
         client.getDrives(sharedDrive -> {
             if (!alive) {
                 // The admin UI asked this data store to stop; do not start another listing.
@@ -1004,9 +1114,11 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             if (logger.isDebugEnabled()) {
                 logger.debug("Crawling a shared drive: {} ({})", sharedDrive.getName(), sharedDrive.getId());
             }
-            storeScope(configMap, client, state, DriveCrawlState.driveScopeKey(sharedDrive.getId()), sharedDrive.getId(), changeConsumer,
-                    () -> client.getFilesInDrive(sharedDrive.getId(), query, fields, file -> submitFile(dataConfig, callback, configMap,
-                            paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file)));
+            storeScope(configMap, client, state, DriveCrawlState.driveScopeKey(sharedDrive.getId()), sharedDrive.getId(),
+                    newChangeConsumer(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService,
+                            crawledFileIds),
+                    () -> client.getFilesInDrive(sharedDrive.getId(), query, fields, file -> submitListedFile(dataConfig, callback,
+                            configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file)));
         });
     }
 
@@ -1048,8 +1160,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             storeScope(configMap, userClient, state, DriveCrawlState.userScopeKey(userEmail), null,
                     newChangeConsumer(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, userClient, executorService,
                             crawledFileIds),
-                    () -> userClient.getFiles(query, GSuiteClient.USER_CORPORA, spaces, fields, file -> submitFile(dataConfig, callback,
-                            configMap, paramMap, scriptMap, defaultDataMap, userClient, executorService, crawledFileIds, file)));
+                    () -> userClient.getFiles(query, GSuiteClient.USER_CORPORA, spaces, fields, file -> submitListedFile(dataConfig,
+                            callback, configMap, paramMap, scriptMap, defaultDataMap, userClient, executorService, crawledFileIds, file)));
         }
     }
 
@@ -1161,9 +1273,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * </p>
      * <p>
      * A change feed is per scope and {@code removed} covers a loss of access as well as a deletion,
-     * so with {@link #TARGET_USERS} or {@link #TARGET_BOTH} a file that one user may no longer read
-     * is dropped from the index even when another user still can. It comes back on the next change
-     * to that file, or on the next full crawl.
+     * so during a crawl such a change is applied only after every scope is read. It is dropped when
+     * another scope reported the file as it is now and the file was indexed again, see
+     * {@link #getReplacedFileIds}. A trashed file is deleted at once.
      * </p>
      *
      * @param dataConfig The data configuration.
@@ -1181,6 +1293,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final Map<String, Object> configMap, final DataStoreParams paramMap, final Map<String, String> scriptMap,
             final Map<String, Object> defaultDataMap, final GSuiteClient client, final ExecutorService executorService,
             final Set<String> crawledFileIds) {
+        final Object scope = new Object();
         return change -> {
             if (!alive) {
                 // The admin UI asked this data store to stop; do not apply any more changes.
@@ -1188,6 +1301,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             }
             final File file = change.getFile();
             if (isDeletion(change)) {
+                if (deferRemoval(configMap, change, scope)) {
+                    return;
+                }
                 if (file != null) {
                     deleteFile(dataConfig, configMap, paramMap, file);
                 } else {
@@ -1202,8 +1318,28 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 }
                 return;
             }
+            recordLiveFile(configMap, file, scope);
             submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file);
         };
+    }
+
+    /**
+     * Holds back a removed change until every scope is read.
+     *
+     * @param configMap The configuration map.
+     * @param change The change.
+     * @param scope The scope that reported it.
+     * @return true when the change is held back.
+     */
+    @SuppressWarnings("unchecked")
+    private boolean deferRemoval(final Map<String, Object> configMap, final Change change, final Object scope) {
+        final String fileId = change.getFileId();
+        if (!Boolean.TRUE.equals(change.getRemoved()) || StringUtil.isBlank(fileId)
+                || !(configMap.get(REMOVALS) instanceof final Map<?, ?> removals)) {
+            return false;
+        }
+        ((Map<String, Removal>) removals).computeIfAbsent(fileId, id -> new Removal(change.getFile())).scopes.add(scope);
+        return true;
     }
 
     /**
@@ -1784,11 +1920,19 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             }
 
             callback.store(localParamMap, dataMap);
+            markStored(configMap, file);
             crawlerStatsHelper.record(statsKey, StatsAction.FINISHED);
         } catch (final Throwable t) {
             handleProcessingError(dataConfig, file, configMap, localParamMap, dataMap, statsKey, crawlerStatsHelper, t);
         } finally {
             crawlerStatsHelper.done(statsKey);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void markStored(final Map<String, Object> configMap, final File file) {
+        if (file.getId() != null && configMap.get(STORED_FILE_IDS) instanceof final Set<?> storedFileIds) {
+            ((Set<String>) storedFileIds).add(file.getId());
         }
     }
 
@@ -2014,6 +2158,19 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 logger.warn("Failed to get contents: {}. {}", file.getName(), e.getMessage());
             }
             return StringUtil.EMPTY;
+        }
+    }
+
+    /** The removed changes of one file. */
+    private static final class Removal {
+
+        /** The file as the change describes it, usually null. */
+        private final File file;
+
+        private final Set<Object> scopes = new HashSet<>();
+
+        private Removal(final File file) {
+            this.file = file;
         }
     }
 
