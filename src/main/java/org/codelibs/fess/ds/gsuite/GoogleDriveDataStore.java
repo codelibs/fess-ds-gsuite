@@ -798,7 +798,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             throw new InterruptedRuntimeException(e);
         } finally {
             executorService.shutdownNow();
-            // a crawl that failed on the way must still delete: a later full walk reports no removal
+            // a crawl that failed on the way must still delete: a token which has moved on does not report the removal again
             applyRemovals(dataConfig, callback, configMap, paramMap, Set.of());
         }
     }
@@ -1256,7 +1256,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         crawlFullyAndAnchor(configMap, client, state, scopeKey, driveId, () -> {
             try {
                 client.getChanges(removalToken, driveId, change -> {
-                    // a file another drive or user has listed in this run is still there
+                    // removed changes all pass, as they wait for every scope; a trashed file listed in this run is skipped
                     if (isDeletion(change) && (Boolean.TRUE.equals(change.getRemoved()) || change.getFileId() == null
                             || !crawledFileIds.contains(change.getFileId()))) {
                         changeConsumer.accept(change);

@@ -65,7 +65,7 @@ public class DriveCrawlState {
 
     /**
      * The prefix of the key which keeps the token of a scope that is still to be listed, so that the
-     * removals since then are applied first.
+     * removals since then are read as well.
      */
     protected static final String REMOVALS_SCOPE_PREFIX = "removals:";
 

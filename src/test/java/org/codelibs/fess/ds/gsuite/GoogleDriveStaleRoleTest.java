@@ -68,8 +68,6 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
     private boolean fullWalkDue;
 
-    private int storedAtDeletion;
-
     @Override
     protected String prepareConfigFile() {
         return "test_app.xml";
@@ -300,7 +298,6 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
                     throw deleteFailure;
                 }
                 deleteQueries.add(queryBuilder);
-                storedAtDeletion = stored.size();
                 return 1L;
             }
 
