@@ -449,6 +449,23 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         }
     }
 
+    /** The second version would be skipped as a duplicate, so the first one must not stay with its old roles. */
+    @Test
+    public void test_fileRemovedAfterItsChangeAndChangedAgainIsReadAgain() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newSharedFile("f1"));
+            client.remove("f1");
+            client.add(newSharedFile("f1"));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete"), events);
+            assertTokensHeld();
+        }
+    }
+
     @Test
     public void test_fileChangedAndThenTrashedIsSentBeforeItIsDeleted() {
         registerHelpers();

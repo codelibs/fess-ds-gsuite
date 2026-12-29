@@ -1429,6 +1429,11 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 }
                 return;
             }
+            if (isOutdated(configMap, file.getId())) {
+                // this version would be skipped as a duplicate: delete the older one and read the feed again
+                holdStartPageTokens(configMap);
+                return;
+            }
             recordLiveFile(configMap, file, scope);
             submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file);
         };
@@ -1451,18 +1456,24 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             return false;
         }
         final Set<Object> live = (Set<Object>) liveScopes.get(fileId);
+        boolean outdated = false;
         if (Boolean.TRUE.equals(change.getRemoved())) {
-            if (live != null) {
-                live.remove(scope);
-            }
+            outdated = live != null && live.remove(scope);
         } else if (live == null) {
             return false;
         } else {
             // the trash holds the file for every scope
+            outdated = !live.isEmpty();
             live.clear();
         }
-        ((Map<String, Removal>) removals).computeIfAbsent(fileId, id -> new Removal(change.getFile()));
+        ((Map<String, Removal>) removals).computeIfAbsent(fileId, id -> new Removal(change.getFile())).outdated |= outdated;
         return true;
+    }
+
+    /** Returns whether a scope took back its report of a file, so the version submitted for it is outdated. */
+    private boolean isOutdated(final Map<String, Object> configMap, final String fileId) {
+        return configMap.get(REMOVALS) instanceof final Map<?, ?> removals && removals.get(fileId) instanceof final Removal removal
+                && removal.outdated;
     }
 
     /**
@@ -2289,6 +2300,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
 
         /** The file as the change describes it, usually null. */
         private final File file;
+
+        private boolean outdated;
 
         private Removal(final File file) {
             this.file = file;
