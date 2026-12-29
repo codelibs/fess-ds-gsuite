@@ -867,6 +867,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         // the permissions of drives and folders read before the removals may be stale
         configMap.put(PERMISSION_RESOLVERS, new ConcurrentHashMap<GSuiteClient, DrivePermissionResolver>());
         outdatedIds.forEach(fileId -> {
+            // the new version can have another URL, and then it would not replace the earlier document
+            deleteFileById(dataConfig, configMap, fileId);
             storedFileIds.remove(fileId);
             readFileAgain(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, fileId, liveScopes.get(fileId).values());
         });

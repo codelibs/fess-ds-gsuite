@@ -414,7 +414,8 @@ public class GoogleDriveUserScopeTest extends UnitDsTestCase {
     public void test_removedChangeAfterTheChangeOfAnotherUserKeepsTheFile() {
         crawlFeeds(List.of(changed(sharerCopy("f1", "a@example.com"))), List.of(removed("f1")));
 
-        assertTrue(deleteQueries.isEmpty());
+        // the earlier document goes before the file is stored again
+        assertEquals(1, deleteQueries.size());
         // read once before the removal and once after it
         assertEquals(2, storedRoles.size());
         assertEquals(Set.of(role(OWNER), role("a@example.com")), Set.copyOf(storedRoles.get(1)));

@@ -29,6 +29,7 @@ import java.util.stream.Stream;
 import org.codelibs.fesen.opensearch.index.query.BoolQueryBuilder;
 import org.codelibs.fesen.opensearch.index.query.QueryBuilder;
 import org.codelibs.fesen.opensearch.index.query.TermQueryBuilder;
+import org.codelibs.fesen.opensearch.index.query.WildcardQueryBuilder;
 import org.codelibs.fess.app.service.FailureUrlService;
 import org.codelibs.fess.ds.callback.IndexUpdateCallback;
 import org.codelibs.fess.entity.DataStoreParams;
@@ -519,7 +520,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawl(client, true, null);
 
-            assertEquals(List.of("send", "refresh", "send"), events);
+            assertEquals(List.of("send", "refresh", "delete", "send"), events);
             assertTokensSaved();
         }
     }
@@ -539,7 +540,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawl(client, true, null);
 
-            assertEquals(List.of("send", "refresh", "send"), events);
+            assertEquals(List.of("send", "refresh", "delete", "send"), events);
             assertTokensSaved();
         }
     }
@@ -556,9 +557,11 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawl(client, true, null);
 
-            assertEquals(List.of("send", "refresh", "send"), events);
+            assertEquals(List.of("send", "refresh", "delete", "send"), events);
             assertEquals(List.of("1a@example.com", "1b@example.com"), rolesOf(0));
             assertEquals(List.of("1a@example.com"), rolesOf(1));
+            // a listing without webViewLink would have indexed another URL, so the earlier one goes by the file ID
+            assertEquals("*f1*", ((WildcardQueryBuilder) ((BoolQueryBuilder) deleteQueries.get(0)).filter().get(1)).value());
             assertTokensSaved();
         }
     }
@@ -575,7 +578,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawl(client, true, null);
 
-            assertEquals(List.of("send", "refresh", "send"), events);
+            assertEquals(List.of("send", "refresh", "delete", "send"), events);
             assertEquals(List.of("1a@example.com", "1b@example.com", "1o@example.com"), rolesOf(0));
             assertEquals(List.of("1a@example.com", "1o@example.com"), rolesOf(1));
         }
@@ -610,7 +613,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawl(client, true, null);
 
-            assertEquals(List.of("send", "refresh", "delete"), events);
+            assertEquals(List.of("send", "refresh", "delete", "delete"), events);
             assertTrue(failureUrls.isEmpty());
             assertTokensSaved();
         }
@@ -627,7 +630,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawlAndExpectFailure(client, true, null);
 
-            assertEquals(List.of("send", "refresh", "delete"), events);
+            assertEquals(List.of("send", "refresh", "delete", "delete"), events);
             assertEquals(List.of("https://drive.google.com/open?id=f1"), failureUrls);
             assertTokensHeld();
         }
@@ -642,7 +645,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawl(client, true, null);
 
-            assertEquals(List.of("send", "refresh", "delete"), events);
+            assertEquals(List.of("send", "refresh", "delete", "delete"), events);
             assertEquals(1, stored.size());
             assertTokensSaved();
         }
@@ -657,7 +660,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawl(client, true, null);
 
-            assertEquals(List.of("send", "refresh", "delete"), events);
+            assertEquals(List.of("send", "refresh", "delete", "delete"), events);
             assertEquals(1, stored.size());
             assertTokensSaved();
         }
@@ -680,7 +683,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawl(client, true, null);
 
-            assertEquals(List.of("send", "refresh", "send"), events);
+            assertEquals(List.of("send", "refresh", "delete", "send"), events);
             assertEquals(List.of("1a@example.com", "1b@example.com"), rolesOf(0));
             assertEquals(List.of("1a@example.com"), rolesOf(1));
         }
@@ -702,7 +705,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawl(client, true, null);
 
-            assertEquals(List.of("send", "refresh", "send"), events);
+            assertEquals(List.of("send", "refresh", "delete", "send"), events);
             assertTokensSaved();
         }
     }
@@ -717,7 +720,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawl(client, true, null);
 
-            assertEquals(List.of("send", "refresh", "send", "delete"), events);
+            assertEquals(List.of("send", "refresh", "delete", "send", "delete"), events);
             assertTokensHeld();
         }
     }
@@ -1558,7 +1561,8 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawl(client, true, null);
 
-            assertTrue(deleteQueries.isEmpty());
+            // the earlier document goes before the file is stored again
+            assertEquals(1, deleteQueries.size());
             assertEquals(3, stored.size());
         }
     }
