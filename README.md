@@ -199,15 +199,49 @@ A file whose permissions resolve to nothing is also removed from the index if th
 it earlier, in a full crawl as well as an incremental one. So is a file whose own permissions Drive
 refuses to list (a `404`, or a `403` that is not a rate limit or quota error). A refusal to list the
 permissions of a shared drive is different, because a user who is not a domain administrator is refused
-too: `default_permissions` applies, and without it the file is skipped and the indexed document is not
-deleted. Any other failure to fetch permissions is recorded as a failure URL and deletes nothing. An
-incremental run then does not save the start page tokens, so the next run reads the same changes again,
-and a full walk that is due repeats on every run, for as long as the failure lasts. The tokens are also
-kept when the document of a trashed or removed file cannot be deleted, and when a request to index
-documents fails.
+too: `default_permissions` applies, and without it the file is skipped. The skip itself deletes nothing,
+but the file is not stored either, so at the end of a crawl with `incremental=false` its indexed document
+is still removed like that of a deleted file if it has no expiry date or `keep_expires_docs=false`.
+
+Any other failure to fetch permissions is recorded as a failure URL and deletes nothing: the crawl goes on
+and then ends in failure, see [Listings and permissions which cannot be
+read](#listings-and-permissions-which-cannot-be-read). An incremental run then saves no start page token,
+so the next run reads the same changes again, and a full walk that is due repeats on every run, for as long
+as the failure lasts. The tokens are also kept when the document of a trashed or removed file cannot be
+deleted, and when a request to index documents fails.
 
 To drop the documents of files that vanished without the change feed reporting it, run the configuration
 once with `incremental=false`. When you set `incremental` back to `true`, delete the `last_full_walk` line.
+
+#### Listings and permissions which cannot be read
+
+Fess deletes the documents which a successful crawl did not see. A crawl which could not read a file
+listing or the permissions of a file therefore records the failure in the failure URL list, processes
+everything else and then ends in failure, also with `ignore_error=true`. Keeping the old documents of a
+failed crawl needs Fess 15.11 or later. A document with an expiry date, which a non-incremental crawl sets
+by default, still expires while the failure lasts if it is not read again.
+
+An incremental run takes no new start page token for a shared drive or a user that it did not list
+completely, while the others move on to their new tokens. The next run lists that one in full again, or, if
+the listing stood in for a change feed that failed, reads that feed again from the old token. A full walk
+that is due discards the old tokens first, and with them the deletions that were not read.
+
+A shared drive or a user whose `files.list` is refused on its first page (a `404`, or a `403` that is not
+a rate limit or quota error) is left out instead: it is recorded as a failure URL, and the crawl can
+succeed. This is how Drive answers, for example, for a shared drive the administrator is not a member of.
+A crawl with `incremental=false` treats its documents like those of deleted files; an incremental one keeps
+them. The crawl still fails when every shared drive and user was refused, for the listing of `legacy`, for
+a `403` reporting `accessNotConfigured` or `insufficientPermissions`, and for a failure after the first
+page.
+
+A listing that Drive flags `incompleteSearch` is a failure too. Drive can do this with `corpora=allDrives`,
+the default of `crawl_target=legacy`. If it persists, use `corpora=user`, which leaves shared drive items
+out, or `crawl_target=shared_drives`.
+
+A drive or a user which keeps failing in another way also blocks the removal of stale documents until it
+can be read again. `user_query` can leave such a user out, for example `user_query=isSuspended=false` for
+suspended accounts which keep failing; a crawl with `incremental=false` then treats the documents no other
+user or drive yields like those of deleted files.
 
 ### Scripts
 

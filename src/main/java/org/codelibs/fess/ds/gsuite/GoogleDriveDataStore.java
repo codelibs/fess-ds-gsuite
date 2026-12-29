@@ -65,6 +65,7 @@ import org.codelibs.fesen.opensearch.index.query.QueryBuilders;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.api.client.googleapis.json.GoogleJsonResponseException;
 import com.google.api.services.drive.model.Change;
 import com.google.api.services.drive.model.File;
 
@@ -146,6 +147,12 @@ public class GoogleDriveDataStore extends AbstractDataStore {
 
     /** Config map key holding the flag that keeps the stored start page tokens of the run. */
     private static final String HOLD_START_PAGE_TOKENS = "hold_start_page_tokens";
+
+    /** Config map key holding the flag that fails the run because something could not be read from Drive. */
+    private static final String INCOMPLETE_CRAWL = "incomplete_crawl";
+
+    /** Config map key holding the {@link ListingTally} of the run. */
+    private static final String LISTING_TALLY = "listing_tally";
 
     /** Parameter key that enables incremental crawling. */
     protected static final String INCREMENTAL = "incremental";
@@ -631,7 +638,15 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * drained. They are <em>not</em> persisted when the crawl was stopped, the executor did not
      * drain in time, the permissions of a file could not be fetched (other than by a refusal), a
      * document could not be deleted or a request to index documents failed: an advanced token would
-     * silently skip the changes that never reached the index.
+     * silently skip the changes that never reached the index. A shared drive or a user that was not
+     * listed completely gets no new token, and the other tokens advance: without a token it is
+     * listed in full again, and with the token of a feed that failed the feed is read again.
+     * </p>
+     * <p>
+     * An incomplete listing and a failed permission lookup also end the run with a
+     * {@link DataStoreException}, after everything else was crawled, so that Fess does not delete
+     * the documents of earlier runs. A shared drive or a user whose listing is refused is left out
+     * without failing the run (see {@link #isRefusedListing(Exception)}), unless none could be read.
      * </p>
      * <p>
      * The tokens are checked against {@link #buildCrawlSignature} before anything is crawled, so a
@@ -650,9 +665,6 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
             final GSuiteClient client) {
         final String crawlTarget = (String) configMap.get(CRAWL_TARGET);
-        // A listing the client could not finish must not disappear: the crawl goes on, but the
-        // operator has to find the failure in the log and in the failure URL list.
-        client.setFailureHandler((target, e) -> handleClientFailure(dataConfig, target, e));
         // changes.list nests the file under changes(file(...)), so it needs the inner projection.
         client.setFileFields(getFileFieldProjection(paramMap));
         final DriveCrawlState state = isIncrementalConfig(dataConfig) ? newCrawlState(dataConfig) : null;
@@ -661,6 +673,23 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         // set when the next run has to read the same changes again
         final AtomicBoolean holdTokens = new AtomicBoolean();
         configMap.put(HOLD_START_PAGE_TOKENS, holdTokens);
+        // set when something could not be read, so that the run fails
+        final AtomicBoolean incomplete = new AtomicBoolean();
+        configMap.put(INCOMPLETE_CRAWL, incomplete);
+        final ListingTally tally = new ListingTally();
+        configMap.put(LISTING_TALLY, tally);
+        // A listing the client could not finish must not disappear: the crawl goes on, but the
+        // operator has to find the failure in the log and in the failure URL list.
+        client.setFailureHandler((target, e) -> {
+            handleClientFailure(dataConfig, target, e);
+            tally.failures++;
+            // legacy has no drive or user to leave out: its one listing is the whole crawl
+            if (!TARGET_LEGACY.equals(crawlTarget) && isRefusedListing(e)) {
+                tally.refused = true;
+            } else {
+                incomplete.set(true);
+            }
+        });
         // A file shared with several users shows up once per viewpoint, so index it once.
         final Set<String> crawledFileIds = ConcurrentHashMap.newKeySet();
         final ExecutorService executorService = newFixedThreadPool(Integer.parseInt(paramMap.getAsString(NUMBER_OF_THREADS, "1")));
@@ -680,6 +709,11 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             }
             if (logger.isDebugEnabled()) {
                 logger.debug("Shutting down thread executor.");
+            }
+            if (tally.refused && !tally.read) {
+                // e.g. the Drive service is turned off: leaving everything out would empty the index
+                logger.warn("Every shared drive and user was refused, so the crawl is treated as incomplete.");
+                incomplete.set(true);
             }
             executorService.shutdown();
             final boolean drained = executorService.awaitTermination(getThreadPoolTimeoutSeconds(paramMap), TimeUnit.SECONDS);
@@ -707,6 +741,11 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 // returning normally would let Fess remove the documents of the cancelled tasks
                 throw new DataStoreException("The crawling tasks did not finish within " + getThreadPoolTimeoutSeconds(paramMap)
                         + " seconds, so the crawl is incomplete. Increase " + THREAD_POOL_TIMEOUT_SECONDS + " if this happens regularly.");
+            }
+            if (incomplete.get()) {
+                // Fess keeps the documents of earlier runs only when storeData does not return normally
+                throw new DataStoreException("Some files or permissions could not be read from Google Drive, so the crawl is incomplete. "
+                        + "See the failure URLs of this data config.");
             }
         } catch (final InterruptedException e) {
             throw new InterruptedRuntimeException(e);
@@ -872,6 +911,23 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     }
 
     /**
+     * Returns whether a failed listing of one shared drive or one user says that it is not open to
+     * the crawler, as opposed to a listing that should have worked. Only the first page can say so:
+     * the client wraps the failure of a later one.
+     *
+     * @param e The failure of the listing.
+     * @return true when the drive or the user is left out without failing the crawl.
+     */
+    protected boolean isRefusedListing(final Exception e) {
+        if (!(e instanceof final GoogleJsonResponseException response) || !DrivePermissionResolver.isAccessRefused(response)) {
+            return false;
+        }
+        // these say that the crawler itself is set up wrongly, which refuses every drive and user
+        final String content = response.getContent();
+        return content == null || !content.contains("\"accessNotConfigured\"") && !content.contains("\"insufficientPermissions\"");
+    }
+
+    /**
      * Walks the files visible to the service account itself, as releases before 15.9 did.
      *
      * @param dataConfig The data configuration.
@@ -893,7 +949,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         final String corpora = paramMap.getAsString("corpora", GSuiteClient.ALL_DRIVES);
         final String spaces = paramMap.getAsString("spaces");
         final String fields = buildFileFields(paramMap);
-        storeScope(client, state, DriveCrawlState.userScopeKey(TARGET_LEGACY), null,
+        storeScope(configMap, client, state, DriveCrawlState.userScopeKey(TARGET_LEGACY), null,
                 newChangeConsumer(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService,
                         crawledFileIds),
                 () -> client.getFiles(query, corpora, spaces, fields, file -> submitFile(dataConfig, callback, configMap, paramMap,
@@ -930,7 +986,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             if (logger.isDebugEnabled()) {
                 logger.debug("Crawling a shared drive: {} ({})", sharedDrive.getName(), sharedDrive.getId());
             }
-            storeScope(client, state, DriveCrawlState.driveScopeKey(sharedDrive.getId()), sharedDrive.getId(), changeConsumer,
+            storeScope(configMap, client, state, DriveCrawlState.driveScopeKey(sharedDrive.getId()), sharedDrive.getId(), changeConsumer,
                     () -> client.getFilesInDrive(sharedDrive.getId(), query, fields, file -> submitFile(dataConfig, callback, configMap,
                             paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file)));
         });
@@ -970,7 +1026,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final GSuiteClient userClient = client.forUser(userEmail);
             // forUser rebuilds the client from the parameters, so the projection is set again here.
             userClient.setFileFields(getFileFieldProjection(paramMap));
-            storeScope(userClient, state, DriveCrawlState.userScopeKey(userEmail), null,
+            storeScope(configMap, userClient, state, DriveCrawlState.userScopeKey(userEmail), null,
                     newChangeConsumer(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, userClient, executorService,
                             crawledFileIds),
                     () -> userClient.getFiles(query, GSuiteClient.USER_CORPORA, spaces, fields, file -> submitFile(dataConfig, callback,
@@ -985,6 +1041,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * ({@code driveId} null). Each has its own change feed and therefore its own start page token.
      * </p>
      *
+     * @param configMap The configuration map.
      * @param client The GSuiteClient bound to this scope.
      * @param state The persisted crawl state, or null when the crawl is not incremental.
      * @param scopeKey The scope key of this scope.
@@ -992,16 +1049,16 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * @param changeConsumer The consumer applied to each change.
      * @param fullCrawl The full listing of this scope.
      */
-    protected void storeScope(final GSuiteClient client, final DriveCrawlState state, final String scopeKey, final String driveId,
-            final Consumer<Change> changeConsumer, final Runnable fullCrawl) {
+    protected void storeScope(final Map<String, Object> configMap, final GSuiteClient client, final DriveCrawlState state,
+            final String scopeKey, final String driveId, final Consumer<Change> changeConsumer, final Runnable fullCrawl) {
         if (state == null) {
-            fullCrawl.run();
+            listScope(configMap, fullCrawl);
             return;
         }
         final String pageToken = state.getToken(scopeKey);
         if (StringUtil.isBlank(pageToken)) {
             logger.info("No start page token for {}. Crawling it fully and taking a token for the next run.", scopeKey);
-            crawlFullyAndAnchor(client, state, scopeKey, driveId, fullCrawl);
+            crawlFullyAndAnchor(configMap, client, state, scopeKey, driveId, fullCrawl);
             return;
         }
         try {
@@ -1009,12 +1066,17 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             if (StringUtil.isNotBlank(newStartPageToken)) {
                 state.putToken(scopeKey, newStartPageToken);
             }
+            getListingTally(configMap).read = true;
         } catch (final Exception e) {
             // The feed lost a page, so the deltas it would have carried are gone. Only a full
             // listing can bring the scope back in sync.
             logger.warn("Failed to read the changes of {}. Crawling it fully and taking a new token.", scopeKey, e);
             state.removeToken(scopeKey);
-            crawlFullyAndAnchor(client, state, scopeKey, driveId, fullCrawl);
+            crawlFullyAndAnchor(configMap, client, state, scopeKey, driveId, fullCrawl);
+            if (state.getToken(scopeKey) == null) {
+                // no listing reports a deletion, so the feed is read again from where it failed
+                state.putToken(scopeKey, pageToken);
+            }
         }
     }
 
@@ -1023,30 +1085,52 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * <p>
      * The token is taken <em>before</em> the listing: a file changed while the listing runs is then
      * replayed by the next run, at worst indexed twice, instead of being missed. A scope whose token
-     * could not be taken is left unanchored, so the next run lists it in full again rather than
-     * resuming from a point it never reached.
+     * could not be taken, or that was not listed completely, is left unanchored, so the next run
+     * lists it in full again rather than resuming from a point it never reached.
      * </p>
      *
+     * @param configMap The configuration map.
      * @param client The GSuiteClient bound to this scope.
      * @param state The persisted crawl state.
      * @param scopeKey The scope key of this scope.
      * @param driveId The shared drive id, or null for a user scope.
      * @param fullCrawl The full listing of this scope.
      */
-    protected void crawlFullyAndAnchor(final GSuiteClient client, final DriveCrawlState state, final String scopeKey, final String driveId,
-            final Runnable fullCrawl) {
+    protected void crawlFullyAndAnchor(final Map<String, Object> configMap, final GSuiteClient client, final DriveCrawlState state,
+            final String scopeKey, final String driveId, final Runnable fullCrawl) {
         String token = null;
         try {
             token = client.getStartPageToken(driveId);
         } catch (final Exception e) {
             logger.warn("Failed to take a start page token for {}. The next run crawls it fully again.", scopeKey, e);
         }
-        fullCrawl.run();
-        if (token != null) {
+        if (listScope(configMap, fullCrawl) && token != null) {
             state.putToken(scopeKey, token);
         } else {
             state.removeToken(scopeKey);
         }
+    }
+
+    /**
+     * Runs the full listing of one scope.
+     *
+     * @param configMap The configuration map.
+     * @param fullCrawl The full listing of the scope.
+     * @return true when the scope was listed completely.
+     */
+    private boolean listScope(final Map<String, Object> configMap, final Runnable fullCrawl) {
+        final ListingTally tally = getListingTally(configMap);
+        final int failures = tally.failures;
+        fullCrawl.run();
+        if (tally.failures != failures) {
+            return false;
+        }
+        tally.read = true;
+        return true;
+    }
+
+    private ListingTally getListingTally(final Map<String, Object> configMap) {
+        return (ListingTally) configMap.get(LISTING_TALLY);
     }
 
     /**
@@ -1240,6 +1324,18 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     private void holdStartPageTokens(final Map<String, Object> configMap) {
         if (configMap.get(HOLD_START_PAGE_TOKENS) instanceof final AtomicBoolean holdTokens) {
             holdTokens.set(true);
+        }
+    }
+
+    /**
+     * Fails this run and keeps its start page tokens, because permissions could not be read.
+     *
+     * @param configMap The configuration map.
+     */
+    private void markIncomplete(final Map<String, Object> configMap) {
+        holdStartPageTokens(configMap);
+        if (configMap.get(INCOMPLETE_CRAWL) instanceof final AtomicBoolean incomplete) {
+            incomplete.set(true);
         }
     }
 
@@ -1502,7 +1598,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 if (DrivePermissionResolver.isAccessRefused(e)) {
                     deleteDocument(dataConfig, configMap, url);
                 } else {
-                    holdStartPageTokens(configMap);
+                    markIncomplete(configMap);
                 }
                 throw e;
             }
@@ -1810,6 +1906,19 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             }
             return StringUtil.EMPTY;
         }
+    }
+
+    /** What the listings of one run met. Only the thread that lists uses it. */
+    private static final class ListingTally {
+
+        /** The number of listings that failed, were refused or were incomplete. */
+        private int failures;
+
+        /** Whether a shared drive or a user was refused. */
+        private boolean refused;
+
+        /** Whether a shared drive or a user was read. */
+        private boolean read;
     }
 
     /**
