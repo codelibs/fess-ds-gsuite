@@ -63,6 +63,12 @@ public class DriveCrawlState {
     /** The prefix of an impersonated user scope key. */
     protected static final String USER_SCOPE_PREFIX = "user:";
 
+    /**
+     * The prefix of the key which keeps the token of a scope that is still to be listed, so that the
+     * removals since then are applied first.
+     */
+    protected static final String REMOVALS_SCOPE_PREFIX = "removals:";
+
     /** The data configuration the state is stored in. May be null in unit tests. */
     protected final DataConfig dataConfig;
 
@@ -71,9 +77,6 @@ public class DriveCrawlState {
 
     /** The tokens a due full walk discarded, from which its removals are read. Never persisted as such. */
     protected final Map<String, String> previousTokens = new LinkedHashMap<>();
-
-    /** The last full walk before the one {@link #startFullWalk()} started. */
-    protected Long previousLastFullWalk;
 
     /** The hash of the crawl scope configuration of the previous run. */
     protected String signature;
@@ -169,26 +172,40 @@ public class DriveCrawlState {
      * Drops every token for a due full walk, keeping them as the previous tokens.
      */
     public void startFullWalk() {
-        previousLastFullWalk = lastFullWalk;
         previousTokens.putAll(tokens);
         clearTokens();
     }
 
     /**
-     * Leaves the walk {@link #startFullWalk()} started due for the next run.
-     */
-    public void repeatFullWalk() {
-        lastFullWalk = previousLastFullWalk;
-    }
-
-    /**
-     * Returns the token {@link #startFullWalk()} dropped for a scope.
+     * Returns the token from which the removals of a scope without a token are still to be read: the
+     * one {@link #putRemovalToken} kept, or else the one {@link #startFullWalk()} dropped.
      *
      * @param scopeKey The scope key.
      * @return The token, or null when there is none.
      */
-    public String getPreviousToken(final String scopeKey) {
-        return previousTokens.get(scopeKey);
+    public String getRemovalToken(final String scopeKey) {
+        final String key = REMOVALS_SCOPE_PREFIX + scopeKey;
+        final String token = tokens.getOrDefault(key, previousTokens.get(key));
+        return token != null ? token : previousTokens.get(scopeKey);
+    }
+
+    /**
+     * Keeps the token of a scope which was not listed, without anchoring the scope.
+     *
+     * @param scopeKey The scope key.
+     * @param token The token to read the removals from.
+     */
+    public void putRemovalToken(final String scopeKey, final String token) {
+        putToken(REMOVALS_SCOPE_PREFIX + scopeKey, token);
+    }
+
+    /**
+     * Drops the token {@link #putRemovalToken} kept for a scope.
+     *
+     * @param scopeKey The scope key.
+     */
+    public void removeRemovalToken(final String scopeKey) {
+        removeToken(REMOVALS_SCOPE_PREFIX + scopeKey);
     }
 
     /**
@@ -238,7 +255,7 @@ public class DriveCrawlState {
      * @return true when at least one scope would resume from its change feed.
      */
     public boolean hasTokens() {
-        return !tokens.isEmpty();
+        return tokens.keySet().stream().anyMatch(key -> !key.startsWith(REMOVALS_SCOPE_PREFIX));
     }
 
     /**

@@ -648,7 +648,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * </p>
      * <p>
      * A due full walk applies the removals each feed reports since its token before it lists the
-     * scope, see {@link #walkAfterRemovals}.
+     * scope, and keeps doing so for a scope until it was listed, see {@link #walkAfterRemovals}.
      * </p>
      * <p>
      * An incomplete listing and a failed permission lookup also end the run with a
@@ -1066,9 +1066,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         }
         final String pageToken = state.getToken(scopeKey);
         if (StringUtil.isBlank(pageToken)) {
-            final String previousToken = state.getPreviousToken(scopeKey);
-            if (StringUtil.isNotBlank(previousToken)) {
-                walkAfterRemovals(configMap, client, state, scopeKey, driveId, previousToken, changeConsumer, fullCrawl);
+            final String removalToken = state.getRemovalToken(scopeKey);
+            if (StringUtil.isNotBlank(removalToken)) {
+                walkAfterRemovals(configMap, client, state, scopeKey, driveId, removalToken, changeConsumer, fullCrawl);
                 return;
             }
             logger.info("No start page token for {}. Crawling it fully and taking a token for the next run.", scopeKey);
@@ -1084,25 +1084,25 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         } catch (final Exception e) {
             // The feed lost a page, so the deltas it would have carried are gone. Only a full
             // listing can bring the scope back in sync.
-            logger.warn("Failed to read the changes of {}. Crawling it fully and taking a new token.", scopeKey, e);
+            logger.warn("Failed to read the changes of {}. Crawling it fully.", scopeKey, e);
             state.removeToken(scopeKey);
             crawlFullyAndAnchor(configMap, client, state, scopeKey, driveId, fullCrawl);
             if (state.getToken(scopeKey) == null) {
-                // no listing reports a deletion, so the feed is read again from where it failed
+                // not listed either: the feed is read again from where it failed
                 state.putToken(scopeKey, pageToken);
+            } else {
+                restoreFeedToken(state, scopeKey, pageToken, e);
             }
         }
     }
 
     /**
-     * Walks a scope of a due full walk. No listing reports a deletion, so the removals the change
-     * feed holds since the previous token are applied first. The rest of the feed is left to the
-     * listing.
+     * Lists a scope whose removals are still to be read from the token it had before a due full walk.
+     * No listing reports a deletion, so the removals the change feed holds since that token are
+     * applied first. The rest of the feed is left to the listing.
      * <p>
-     * The previous token stays when no new one was anchored, or when the feed could not be read, so
-     * that the removals are read again. A token Drive rejects for good is given up once a new one is
-     * anchored. When the walk of the scope fails the run, the full walk stays due: the next run would
-     * otherwise read only the feed from the previous token.
+     * A scope which was not listed stays without a token, so that only it is listed again, and the
+     * old token is kept apart for its removals.
      * </p>
      *
      * @param configMap The configuration map.
@@ -1110,19 +1110,19 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * @param state The persisted crawl state.
      * @param scopeKey The scope key of this scope.
      * @param driveId The shared drive id, or null for a user scope.
-     * @param previousToken The token of this scope before the walk.
+     * @param removalToken The token to read the removals from.
      * @param changeConsumer The consumer applied to each removal.
      * @param fullCrawl The full listing of this scope.
      */
     private void walkAfterRemovals(final Map<String, Object> configMap, final GSuiteClient client, final DriveCrawlState state,
-            final String scopeKey, final String driveId, final String previousToken, final Consumer<Change> changeConsumer,
+            final String scopeKey, final String driveId, final String removalToken, final Consumer<Change> changeConsumer,
             final Runnable fullCrawl) {
         final Set<?> crawledFileIds = (Set<?>) configMap.get(CRAWLED_FILE_IDS);
         final AtomicReference<Exception> feedFailure = new AtomicReference<>();
         // inside the listing, so that the new token is taken first and no removal falls between the two
         crawlFullyAndAnchor(configMap, client, state, scopeKey, driveId, () -> {
             try {
-                client.getChanges(previousToken, driveId, change -> {
+                client.getChanges(removalToken, driveId, change -> {
                     // a file another drive or user has listed in this run is still there
                     if (isDeletion(change) && (change.getFileId() == null || !crawledFileIds.contains(change.getFileId()))) {
                         changeConsumer.accept(change);
@@ -1134,20 +1134,31 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             }
             fullCrawl.run();
         });
-        final Exception failure = feedFailure.get();
         if (state.getToken(scopeKey) == null) {
-            state.putToken(scopeKey, previousToken);
-            // a refused drive or user does not fail the run, and would keep the walk due for good
-            if (configMap.get(INCOMPLETE_CRAWL) instanceof final AtomicBoolean incomplete && incomplete.get()) {
-                state.repeatFullWalk();
-            }
-        } else if (failure != null) {
-            if (isRejectedFeed(failure)) {
-                logger.warn("Drive rejects the change feed of {}, so its removals are not applied. Run this configuration once with "
-                        + "{}=false to drop the documents of removed files.", scopeKey, INCREMENTAL);
-            } else {
-                state.putToken(scopeKey, previousToken);
-            }
+            state.putRemovalToken(scopeKey, removalToken);
+            return;
+        }
+        state.removeRemovalToken(scopeKey);
+        if (feedFailure.get() != null) {
+            restoreFeedToken(state, scopeKey, removalToken, feedFailure.get());
+        }
+    }
+
+    /**
+     * Puts back the token of a feed which could not be read, although the scope was listed: no listing
+     * reports a deletion. A token Drive rejects for good is given up for the one just anchored.
+     *
+     * @param state The persisted crawl state.
+     * @param scopeKey The scope key.
+     * @param token The token of the feed which failed.
+     * @param failure The failure of the feed.
+     */
+    private void restoreFeedToken(final DriveCrawlState state, final String scopeKey, final String token, final Exception failure) {
+        if (isRejectedFeed(failure)) {
+            logger.warn("Drive rejects the change feed of {}, so its removals are not applied. Run this configuration once with "
+                    + "{}=false to drop the documents of removed files.", scopeKey, INCREMENTAL);
+        } else {
+            state.putToken(scopeKey, token);
         }
     }
 

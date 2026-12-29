@@ -68,6 +68,8 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
     private boolean fullWalkDue;
 
+    private int storedAtDeletion;
+
     @Override
     protected String prepareConfigFile() {
         return "test_app.xml";
@@ -298,6 +300,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
                     throw deleteFailure;
                 }
                 deleteQueries.add(queryBuilder);
+                storedAtDeletion = stored.size();
                 return 1L;
             }
 
@@ -828,21 +831,6 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         }
     }
 
-    @Test
-    public void test_failedFeedAndCompleteListingTakeTheNewToken() {
-        registerHelpers();
-        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
-            client.queueServerError();
-            client.queueToken();
-            client.queueFiles("f1", "");
-
-            crawl(client, true, null);
-
-            assertEquals(1, stored.size());
-            assertEquals("T-NEW", crawlState.getToken("user:legacy"));
-        }
-    }
-
     /** No listing reports a deletion, so a due walk must not drop the tokens without reading the removals. */
     @Test
     public void test_dueFullWalkAppliesTheRemovalsFirst() {
@@ -927,31 +915,148 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             crawlAndExpectFailure(client, true, null);
 
             assertEquals(1, deleteQueries.size());
-            assertEquals("T1", crawlState.getToken("user:legacy"));
-            // the walk is still due: resuming the feed would leave the permissions as they are
-            assertEquals(Long.valueOf(0L), crawlState.getLastFullWalk());
+            assertNull("listed again by the next run", crawlState.getToken("user:legacy"));
+            assertEquals("T1", crawlState.getRemovalToken("user:legacy"));
         }
     }
 
-    /** A drive which stays refused must not turn every run into a full walk. */
+    /** Only the drive that was not listed is listed again, after the removals since its old token. */
     @Test
-    public void test_dueFullWalkWithARefusedDriveIsNotRepeated() {
+    public void test_dueFullWalkListsOnlyTheFailedDriveAgain() {
         registerHelpers();
         fullWalkDue = true;
         crawlTarget = GoogleDriveDataStore.TARGET_SHARED_DRIVES;
-        startPageTokens = "{\"drive:D1\":\"T1\"}";
+        startPageTokens = "{\"drive:D1\":\"T1\",\"drive:D2\":\"T2\"}";
         try (ListingClient client = new ListingClient(new MockDriveTransport())) {
             client.queueDrives();
             client.queueToken();
-            client.queueError(404, "notFound");
-            client.queueError(404, "notFound");
+            client.queueChanges();
+            client.queueServerError();
             client.queueToken();
+            client.queueChanges();
+            client.queueFiles("f2", "");
+
+            crawlAndExpectFailure(client, true, null);
+
+            assertNull(crawlState.getToken("drive:D1"));
+            assertEquals("T-NEW", crawlState.getToken("drive:D2"));
+            assertTrue(crawlState.getLastFullWalk() > 0L);
+        }
+        startPageTokens = crawlState.toJson();
+        fullWalkDue = false;
+        resetRecords();
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueDrives();
+            client.queueToken();
+            client.queueRemoval("f9");
+            client.queueFiles("f1", "");
+            client.queueChanges();
+
+            crawl(client, true, null);
+
+            assertEquals(1, deleteQueries.size());
+            assertEquals(1, stored.size());
+            final List<String> urls = client.transport.getRequestedUrls();
+            assertEquals(5, urls.size());
+            assertTrue(urls.get(2).contains("pageToken=T1"));
+            assertTrue("the other drive resumes its feed", urls.get(4).contains("/changes?"));
+            assertEquals("T-NEW", crawlState.getToken("drive:D1"));
+            assertNull(crawlState.getRemovalToken("drive:D1"));
+        }
+    }
+
+    /** The run fails, the walk is recorded, and every drive is still to be listed. */
+    @Test
+    public void test_dueFullWalkWithEveryDriveRefusedListsThemAllAgain() {
+        registerHelpers();
+        fullWalkDue = true;
+        crawlTarget = GoogleDriveDataStore.TARGET_SHARED_DRIVES;
+        startPageTokens = "{\"drive:D1\":\"T1\",\"drive:D2\":\"T2\"}";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueDrives();
+            for (int i = 0; i < 2; i++) {
+                client.queueToken();
+                client.queueError(404, "notFound");
+                client.queueError(404, "notFound");
+            }
+
+            crawlAndExpectFailure(client, true, null);
+
+            assertNull(crawlState.getToken("drive:D1"));
+            assertNull(crawlState.getToken("drive:D2"));
+        }
+        startPageTokens = crawlState.toJson();
+        fullWalkDue = false;
+        resetRecords();
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueDrives();
+            client.queueToken();
+            client.queueChanges();
+            client.queueFiles("f1", "");
+            client.queueToken();
+            client.queueChanges();
             client.queueFiles("f2", "");
 
             crawl(client, true, null);
 
-            assertEquals("T1", crawlState.getToken("drive:D1"));
-            assertTrue(crawlState.getLastFullWalk() > 0L);
+            assertEquals(2, stored.size());
+            final List<String> urls = client.transport.getRequestedUrls();
+            assertTrue(urls.get(2).contains("pageToken=T1"));
+            assertTrue(urls.get(5).contains("pageToken=T2"));
+        }
+    }
+
+    /** The old document of a moved file goes before the drive which has the file now stores it. */
+    @Test
+    public void test_dueFullWalkKeepsAFileMovedToALaterDrive() {
+        registerHelpers();
+        fullWalkDue = true;
+        crawlTarget = GoogleDriveDataStore.TARGET_SHARED_DRIVES;
+        startPageTokens = "{\"drive:D1\":\"T1\",\"drive:D2\":\"T2\"}";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueDrives();
+            client.queueToken();
+            client.queueRemoval("f1");
+            client.queueFiles("f0", "");
+            client.queueToken();
+            client.queueChanges();
+            client.queueFiles("f1", "");
+
+            crawl(client, true, null);
+
+            assertEquals(1, deleteQueries.size());
+            assertEquals("nothing was stored yet when the document was removed", 0, storedAtDeletion);
+            assertEquals(2, stored.size());
+        }
+    }
+
+    /** No listing reports a deletion, so a feed that could not be read is read again. */
+    @Test
+    public void test_failedFeedKeepsTheOldTokenWhenTheListingWorks() {
+        registerHelpers();
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueServerError();
+            client.queueToken();
+            client.queueFiles("f1", "");
+
+            crawl(client, true, null);
+
+            assertEquals(1, stored.size());
+            assertEquals("T1", crawlState.getToken("user:legacy"));
+        }
+    }
+
+    @Test
+    public void test_rejectedFeedIsReplacedWhenTheListingWorks() {
+        registerHelpers();
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueError(410, "invalid");
+            client.queueToken();
+            client.queueFiles("f1", "");
+
+            crawl(client, true, null);
+
+            assertEquals("T-NEW", crawlState.getToken("user:legacy"));
         }
     }
 

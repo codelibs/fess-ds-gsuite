@@ -284,6 +284,31 @@ public class GoogleDriveCrawlSignatureTest extends UnitDsTestCase {
     }
 
     /**
+     * A scope which was not listed since its removals were kept still has them when a walk is due.
+     */
+    @Test
+    public void test_applyCrawlSignature_keepsThePendingRemovalsForADueWalk() {
+        final GoogleDriveDataStore dataStore = new GoogleDriveDataStore();
+        final DriveCrawlState state = new SilentState(newDataConfig("start_page_tokens={\"removals:drive:d1\":\"111\"}\ncrawl_signature="
+                + dataStore.buildCrawlSignature(newParams()) + "\nlast_full_walk=0"));
+        dataStore.applyCrawlSignature(state, newParams());
+        assertFalse(state.hasTokens());
+        assertEquals("111", state.getRemovalToken("drive:d1"));
+    }
+
+    /**
+     * Another configuration may read as another account, whose removals are not these.
+     */
+    @Test
+    public void test_applyCrawlSignature_dropsThePendingRemovalsWhenIncompatible() {
+        final GoogleDriveDataStore dataStore = new GoogleDriveDataStore();
+        final DriveCrawlState state =
+                new SilentState(newDataConfig("start_page_tokens={\"removals:drive:d1\":\"111\"}\ncrawl_signature=STALE"));
+        dataStore.applyCrawlSignature(state, newParams());
+        assertNull(state.getRemovalToken("drive:d1"));
+    }
+
+    /**
      * A resumed run does not move the time of the last full walk.
      */
     @Test
