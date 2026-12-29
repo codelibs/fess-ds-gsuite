@@ -42,6 +42,7 @@ import org.junit.jupiter.api.Test;
 import com.google.api.client.http.HttpRequestInitializer;
 import com.google.api.services.drive.model.Change;
 import com.google.api.services.drive.model.File;
+import com.google.api.services.drive.model.Permission;
 import com.google.auth.oauth2.GoogleCredentials;
 
 /**
@@ -67,6 +68,14 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
     private String startPageTokens = "{\"user:legacy\":\"T1\"}";
 
     private boolean fullWalkDue;
+
+    /** Holds documents back until commit() is called, like the callback of a running Fess. */
+    private boolean buffering;
+
+    private final List<Map<String, Object>> buffer = new ArrayList<>();
+
+    /** The order in which documents were sent, refreshed and deleted. */
+    private final List<String> events = new ArrayList<>();
 
     @Override
     protected String prepareConfigFile() {
@@ -207,6 +216,14 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             feed.add(new Change().setFileId(file.getId()).setFile(file));
         }
 
+        private void remove(final String id) {
+            feed.add(new Change().setFileId(id).setRemoved(true));
+        }
+
+        private void trash(final File file) {
+            add(file.setTrashed(true));
+        }
+
         private void queueError(final int status, final String reason) {
             transport.queue(status, "application/json; charset=UTF-8",
                     "{\"error\":{\"code\":" + status + ",\"errors\":[{\"reason\":\"" + reason + "\"}],\"message\":\"" + reason + "\"}}");
@@ -290,6 +307,10 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
                 .setSize(Long.valueOf(11L));
     }
 
+    private static File newSharedFile(final String id) {
+        return newFile(id).setPermissions(List.of(new Permission().setType("user").setEmailAddress("a@example.com")));
+    }
+
     private GoogleDriveDataStore newDataStore() {
         return new GoogleDriveDataStore() {
             @Override
@@ -298,7 +319,13 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
                     throw deleteFailure;
                 }
                 deleteQueries.add(queryBuilder);
+                events.add("delete");
                 return 1L;
+            }
+
+            @Override
+            protected void refreshDocuments() {
+                events.add("refresh");
             }
 
             @Override
@@ -342,7 +369,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         final IndexUpdateCallback callback = new IndexUpdateCallback() {
             @Override
             public void store(final DataStoreParams params, final Map<String, Object> dataMap) {
-                stored.add(dataMap);
+                (buffering ? buffer : stored).add(dataMap);
             }
 
             @Override
@@ -357,7 +384,11 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             @Override
             public void commit() {
-                // no-op
+                if (!buffer.isEmpty()) {
+                    stored.addAll(buffer);
+                    buffer.clear();
+                    events.add("send");
+                }
             }
         };
         newDataStore().storeFiles(dataConfig, callback, configMap, paramMap, Map.of("url", "url"), new HashMap<>(), client);
@@ -386,6 +417,124 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
     /** The next run has to read the same changes again. */
     private void assertTokensHeld() {
         assertEquals(0, crawlState.updates.get());
+    }
+
+    /** A delete query matches only what was sent and refreshed, so the documents of the run go out first. */
+    @Test
+    public void test_fileChangedAndThenRemovedIsSentBeforeItIsDeleted() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newSharedFile("f1"));
+            client.remove("f1");
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete"), events);
+        }
+    }
+
+    /** The last report of a scope counts. */
+    @Test
+    public void test_fileRemovedAndThenChangedIsKept() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.remove("f1");
+            client.add(newSharedFile("f1"));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh"), events);
+        }
+    }
+
+    /** The second version would be skipped as a duplicate, so the first one must not stay with its old roles. */
+    @Test
+    public void test_fileRemovedAfterItsChangeAndChangedAgainIsReadAgain() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newSharedFile("f1"));
+            client.remove("f1");
+            client.add(newSharedFile("f1"));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete"), events);
+            assertTokensHeld();
+        }
+    }
+
+    /** A listing by another user is no different from a second change: it would be skipped as a duplicate. */
+    @Test
+    public void test_fileRemovedAfterItsChangeAndListedByAnotherUserIsReadAgain() {
+        registerHelpers();
+        buffering = true;
+        crawlTarget = GoogleDriveDataStore.TARGET_USERS;
+        startPageTokens = "{\"user:a@example.com\":\"T1\"}";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.transport.queueJson("{\"changes\":[{\"fileId\":\"f1\",\"file\":{\"id\":\"f1\",\"name\":\"f1.txt\","
+                    + "\"mimeType\":\"text/plain\",\"size\":\"11\",\"permissions\":[{\"type\":\"user\",\"emailAddress\":"
+                    + "\"a@example.com\"}]}},{\"fileId\":\"f1\",\"removed\":true}],\"newStartPageToken\":\"T-NEXT\"}");
+            client.queueToken();
+            client.queueFiles("f1", "");
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete"), events);
+            assertTokensHeld();
+        }
+    }
+
+    /** A full walk lists the trash too: there is nothing to read again for such an entry. */
+    @Test
+    public void test_trashedFileInAListingDoesNotHoldTheTokens() {
+        registerHelpers();
+        buffering = true;
+        crawlTarget = GoogleDriveDataStore.TARGET_USERS;
+        startPageTokens = "{\"user:a@example.com\":\"T1\"}";
+        final String file = "\"id\":\"f1\",\"name\":\"f1.txt\",\"mimeType\":\"text/plain\",\"size\":\"11\","
+                + "\"permissions\":[{\"type\":\"user\",\"emailAddress\":\"a@example.com\"}]";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.transport.queueJson("{\"changes\":[{\"fileId\":\"f1\",\"file\":{" + file + "}},{\"fileId\":\"f1\",\"file\":{" + file
+                    + ",\"trashed\":true}}],\"newStartPageToken\":\"T-NEXT\"}");
+            client.queueToken();
+            client.transport.queueJson("{\"files\":[{" + file + ",\"trashed\":true}]}");
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete"), events);
+            assertTokensSaved();
+        }
+    }
+
+    @Test
+    public void test_fileChangedAndThenTrashedIsSentBeforeItIsDeleted() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newSharedFile("f1"));
+            client.trash(newSharedFile("f1"));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("send", "refresh", "delete"), events);
+        }
+    }
+
+    @Test
+    public void test_fileTrashedAndThenRestoredIsKept() {
+        registerHelpers();
+        buffering = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.trash(newSharedFile("f1"));
+            client.add(newSharedFile("f1"));
+
+            crawl(client, true, null);
+
+            assertEquals(List.of("delete", "send"), events);
+        }
     }
 
     @Test

@@ -798,16 +798,16 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             throw new InterruptedRuntimeException(e);
         } finally {
             executorService.shutdownNow();
-            // a crawl that failed on the way must still delete: a token which has moved on does not report the removal again
+            // a crawl that failed on the way still deletes: a configuration change would discard the tokens not saved here
             applyRemovals(dataConfig, callback, configMap, paramMap, Set.of());
         }
     }
 
     /**
-     * Returns the files that lost access in one scope but are still reported by another one, and whose
-     * documents were replaced in this run. Their removal must not delete the new document. Without a
-     * new document, the earlier one may still carry the roles of the user who lost access, so it is
-     * deleted.
+     * Returns the removed files which some scope still reports as readable, the last report of each
+     * scope counting, and whose documents were replaced in this run. Their removal must not delete the
+     * new document. Without a new document, the earlier one may still carry the roles of the user who
+     * lost access, so it is deleted.
      *
      * @param dataConfig The data configuration.
      * @param callback The callback to index the files.
@@ -820,18 +820,29 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         final Map<String, Removal> removals = (Map<String, Removal>) configMap.get(REMOVALS);
         final Map<String, Set<Object>> liveScopes = (Map<String, Set<Object>>) configMap.get(LIVE_SCOPES);
         final Set<String> storedFileIds = (Set<String>) configMap.get(STORED_FILE_IDS);
-        final Set<String> fileIds = removals.entrySet()
+        final Set<String> fileIds = removals.keySet()
                 .stream()
-                .filter(e -> storedFileIds.contains(e.getKey())
-                        && !e.getValue().scopes.containsAll(liveScopes.getOrDefault(e.getKey(), Set.of())))
-                .map(Map.Entry::getKey)
+                .filter(id -> storedFileIds.contains(id) && !liveScopes.getOrDefault(id, Set.of()).isEmpty())
                 .collect(Collectors.toSet());
-        if (fileIds.isEmpty()) {
+        if (removals.keySet().stream().noneMatch(storedFileIds::contains)) {
             return fileIds;
         }
-        // the earlier document stays until the new one is sent
+        // the earlier document stays until the new one is sent, and a removal only deletes what the index shows
         commitDocuments(callback);
+        refreshDocuments();
         return callback.getFailure(dataConfig.getConfigId()) == null ? fileIds : Set.of();
+    }
+
+    /**
+     * Makes the sent documents visible to a delete query. Exists as an override point for tests.
+     */
+    protected void refreshDocuments() {
+        ComponentUtil.getSearchEngineClient()
+                .admin()
+                .indices()
+                .prepareRefresh(ComponentUtil.getFessConfig().getIndexDocumentUpdateIndex())
+                .execute()
+                .actionGet();
     }
 
     /**
@@ -860,17 +871,31 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     }
 
     /**
-     * Records that a scope reported a file as readable now.
+     * Records that a scope reported a file as readable now. A report which follows a taken back one is
+     * refused: it would be skipped as a duplicate, so the older version is deleted and the start page
+     * tokens are held for the next run to read the file again.
      *
      * @param configMap The configuration map.
      * @param file The file.
      * @param scope The scope.
+     * @return false when the file must not be submitted.
      */
     @SuppressWarnings("unchecked")
-    private void recordLiveFile(final Map<String, Object> configMap, final File file, final Object scope) {
+    private boolean recordLiveFile(final Map<String, Object> configMap, final File file, final Object scope) {
+        if (isOutdated(configMap, file.getId())) {
+            // a trashed entry of a listing does not bring the file back, so there is nothing to read again
+            if (!Boolean.TRUE.equals(file.getTrashed())) {
+                if (logger.isDebugEnabled()) {
+                    logger.debug("Holding the start page tokens to read {} again: it was taken back and is reported again.", file.getId());
+                }
+                holdStartPageTokens(configMap);
+            }
+            return false;
+        }
         if (file.getId() != null && !Boolean.TRUE.equals(file.getTrashed()) && configMap.get(LIVE_SCOPES) instanceof final Map<?, ?> map) {
             ((Map<String, Set<Object>>) map).computeIfAbsent(file.getId(), id -> new HashSet<>()).add(scope);
         }
+        return true;
     }
 
     /**
@@ -890,8 +915,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     private void submitListedFile(final DataConfig dataConfig, final IndexUpdateCallback callback, final Map<String, Object> configMap,
             final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
             final GSuiteClient client, final ExecutorService executorService, final Set<String> crawledFileIds, final File file) {
-        recordLiveFile(configMap, file, LISTING_SCOPE);
-        submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file);
+        if (recordLiveFile(configMap, file, LISTING_SCOPE)) {
+            submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file);
+        }
     }
 
     /**
@@ -1375,7 +1401,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * A change feed is per scope and {@code removed} covers a loss of access as well as a deletion,
      * so during a crawl such a change is applied only after every scope is read. It is dropped when
      * another scope reported the file as it is now and the file was indexed again, see
-     * {@link #getReplacedFileIds}. A trashed file is deleted at once.
+     * {@link #getReplacedFileIds}. A trashed file is deleted at once unless this run has reported it as
+     * readable; then it waits like a removed one.
      * </p>
      *
      * @param dataConfig The data configuration.
@@ -1418,28 +1445,48 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                 }
                 return;
             }
-            recordLiveFile(configMap, file, scope);
-            submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds, file);
+            if (recordLiveFile(configMap, file, scope)) {
+                submitFile(dataConfig, callback, configMap, paramMap, scriptMap, defaultDataMap, client, executorService, crawledFileIds,
+                        file);
+            }
         };
     }
 
     /**
-     * Holds back a removed change until every scope is read.
+     * Holds back a removed change until every scope is read. So is the trashing of a file which this
+     * run has reported as readable, because its document may not be sent yet.
      *
      * @param configMap The configuration map.
-     * @param change The change.
+     * @param change The change, a removal or a trashed file.
      * @param scope The scope that reported it.
      * @return true when the change is held back.
      */
     @SuppressWarnings("unchecked")
     private boolean deferRemoval(final Map<String, Object> configMap, final Change change, final Object scope) {
         final String fileId = change.getFileId();
-        if (!Boolean.TRUE.equals(change.getRemoved()) || StringUtil.isBlank(fileId)
-                || !(configMap.get(REMOVALS) instanceof final Map<?, ?> removals)) {
+        if (StringUtil.isBlank(fileId) || !(configMap.get(REMOVALS) instanceof final Map<?, ?> removals)
+                || !(configMap.get(LIVE_SCOPES) instanceof final Map<?, ?> liveScopes)) {
             return false;
         }
-        ((Map<String, Removal>) removals).computeIfAbsent(fileId, id -> new Removal(change.getFile())).scopes.add(scope);
+        final Set<Object> live = (Set<Object>) liveScopes.get(fileId);
+        boolean outdated = false;
+        if (Boolean.TRUE.equals(change.getRemoved())) {
+            outdated = live != null && live.remove(scope);
+        } else if (live == null) {
+            return false;
+        } else {
+            // the trash holds the file for every scope
+            outdated = !live.isEmpty();
+            live.clear();
+        }
+        ((Map<String, Removal>) removals).computeIfAbsent(fileId, id -> new Removal(change.getFile())).outdated |= outdated;
         return true;
+    }
+
+    /** Returns whether a scope took back its report of a file, so the version submitted for it is outdated. */
+    private boolean isOutdated(final Map<String, Object> configMap, final String fileId) {
+        return configMap.get(REMOVALS) instanceof final Map<?, ?> removals && removals.get(fileId) instanceof final Removal removal
+                && removal.outdated;
     }
 
     /**
@@ -2267,7 +2314,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
         /** The file as the change describes it, usually null. */
         private final File file;
 
-        private final Set<Object> scopes = new HashSet<>();
+        private boolean outdated;
 
         private Removal(final File file) {
             this.file = file;
