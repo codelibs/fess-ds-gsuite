@@ -21,8 +21,9 @@ once to delete them:
 
 1. Set `incremental=false`, and remove a `delete_old_docs=false` line if there is one.
 2. Run the crawl. When it completes, it deletes the documents without an expiration date that it did
-   not write, including those of shared drive files. It also deletes those of a user whose Drive it
-   could not list, so check the log for listing failures.
+   not write, including those of shared drive files. It also deletes those of a user whose listing Drive
+   refuses, so check the log for listing failures. After any other listing failure the crawl ends in failure
+   and deletes nothing.
 3. Set `incremental=true` again and delete the `last_full_walk` line. The next run then walks everything
    and indexes the documents without an expiration date again.
 

@@ -1024,9 +1024,33 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             crawl(client, true, null);
 
-            assertEquals(1, deleteQueries.size());
-            assertEquals("nothing was stored yet when the document was removed", 0, storedAtDeletion);
+            assertTrue(deleteQueries.isEmpty());
             assertEquals(2, stored.size());
+        }
+    }
+
+    /** A drive which listed a file without indexing it again does not keep the document another drive reports as removed. */
+    @Test
+    public void test_dueFullWalkRemovesAListedFileWhichIsNotIndexedAgain() {
+        registerHelpers();
+        fullWalkDue = true;
+        crawlTarget = GoogleDriveDataStore.TARGET_SHARED_DRIVES;
+        startPageTokens = "{\"drive:D1\":\"T1\",\"drive:D2\":\"T2\"}";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueDrives();
+            client.queueToken();
+            client.queueChanges();
+            // over max_size, so f1 is listed but not stored
+            client.transport.queueJson("{\"files\":[{\"id\":\"f1\",\"name\":\"f1.txt\",\"mimeType\":\"text/plain\",\"size\":\"99999999\","
+                    + "\"permissions\":[{\"type\":\"user\",\"emailAddress\":\"a@example.com\"}]}]}");
+            client.queueToken();
+            client.queueRemoval("f1");
+            client.queueFiles("f2", "");
+
+            crawl(client, true, null);
+
+            assertEquals(1, stored.size());
+            assertEquals(1, deleteQueries.size());
         }
     }
 

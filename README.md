@@ -204,9 +204,9 @@ A change to the permissions of a shared drive or a folder is not reported for th
 The crawl therefore walks everything again when the last full walk started at least
 `full_walk_interval_hours` (default `23`, so a daily schedule walks everything each time) ago, and such a
 change takes up to that long to apply to search results. `0` turns the periodic walk off. The first
-incremental run after an upgrade from 15.10 or earlier walks everything. Before such a walk lists a drive or
-a user, it removes the documents of the files which the change feed reports as deleted or no longer readable
-since the last run. A full walk, like a crawl with `incremental=false`, also lists and indexes the files in the
+incremental run after an upgrade from 15.10 or earlier walks everything. Such a walk also removes the
+documents of the files which the change feed reports as deleted or no longer readable since the last run, in
+the same way as above. A full walk, like a crawl with `incremental=false`, also lists and indexes the files in the
 trash. To leave them out, add `trashed=false` to `query` and run the configuration once with
 `incremental=false`, which removes those already indexed.
 
@@ -243,7 +243,7 @@ by default, still expires while the failure lasts if it is not read again.
 An incremental run takes no new start page token for a shared drive or a user that it did not list
 completely, while the others move on to their new tokens. The next run lists that one in full again. When
 this happens in a full walk which was due, its old token is kept under a `removals:` key in
-`start_page_tokens`, and the removals since then are applied before that listing. If the listing stood in for a
+`start_page_tokens`, and the removals since then are applied in the run which lists it. If the listing stood in for a
 change feed that failed, the next run reads that feed again from the old token instead.
 
 A change feed that cannot be read also keeps its old token when the listing works, so that the removals are

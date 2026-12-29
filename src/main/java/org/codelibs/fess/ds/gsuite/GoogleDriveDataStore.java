@@ -672,8 +672,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * listed in full again, and with a token its feed is read again.
      * </p>
      * <p>
-     * A due full walk applies the removals each feed reports since its token before it lists the
-     * scope, and keeps doing so for a scope until it was listed, see {@link #walkAfterRemovals}.
+     * A due full walk also reads the removals each feed reports since its token, and keeps doing so
+     * for a scope until it was listed, see {@link #walkAfterRemovals}. Like other removals, they are
+     * applied once every scope is read.
      * </p>
      * <p>
      * An incomplete listing and a failed permission lookup also end the run with a
@@ -1230,7 +1231,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     /**
      * Lists a scope whose removals are still to be read from the token it had before a due full walk.
      * No listing reports a deletion, so the removals the change feed holds since that token are
-     * applied first. The rest of the feed is left to the listing.
+     * read first. Like other removals, they are applied once every scope is read. The rest of the
+     * feed is left to the listing.
      * <p>
      * A scope which was not listed stays without a token, so that only it is listed again, and the
      * old token is kept apart for its removals.
@@ -1255,7 +1257,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             try {
                 client.getChanges(removalToken, driveId, change -> {
                     // a file another drive or user has listed in this run is still there
-                    if (isDeletion(change) && (change.getFileId() == null || !crawledFileIds.contains(change.getFileId()))) {
+                    if (isDeletion(change) && (Boolean.TRUE.equals(change.getRemoved()) || change.getFileId() == null
+                            || !crawledFileIds.contains(change.getFileId()))) {
                         changeConsumer.accept(change);
                     }
                 });
