@@ -48,6 +48,7 @@ import org.codelibs.core.exception.InterruptedRuntimeException;
 import org.codelibs.core.lang.StringUtil;
 import org.codelibs.fess.Constants;
 import org.codelibs.fess.crawler.exception.CrawlingAccessException;
+import org.codelibs.fess.crawler.exception.ExtractException;
 import org.codelibs.fess.crawler.exception.MaxLengthExceededException;
 import org.codelibs.fess.crawler.util.TemporaryFileInputStream;
 import org.codelibs.fess.entity.DataStoreParams;
@@ -1501,13 +1502,18 @@ public class GSuiteClient implements AutoCloseable {
     /**
      * Returns whether a failed request may succeed later: a status which is retried, {@code 401},
      * {@code 408}, any {@code 5xx}, a used up quota, or a failure of the network. Any other answer, such
-     * as a {@code 404}, a refusing {@code 403} or an export over the size limit, is not such a failure.
+     * as a {@code 404}, a refusing {@code 403} or an export over the size limit, is not such a failure,
+     * and neither is a file whose text cannot be extracted.
      *
      * @param t The failure.
      * @return true if the request may succeed later.
      */
     protected static boolean isTransientFailure(final Throwable t) {
         for (final Throwable cause : ExceptionUtils.getThrowableList(t)) {
+            // the extractor also wraps the IOException of a broken file, which stays broken
+            if (cause instanceof ExtractException) {
+                return false;
+            }
             if (cause instanceof final HttpResponseException e) {
                 final int status = e.getStatusCode();
                 if (status == 401 || status == 408 || status >= 500 || isRetryable(e)) {

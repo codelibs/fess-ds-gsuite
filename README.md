@@ -242,7 +242,9 @@ listing or the permissions of a file therefore records the failure in the failur
 everything else and then ends in failure, also with `ignore_error=true`. The same applies when the export
 of a Google native file fails in a way that may not happen again (HTTP 401, 408, 429 or 5xx, a quota, or a
 network failure). An export which Drive refuses, or over its size limit, is recorded as a failure URL only,
-and the document of an earlier crawl is deleted like that of a removed file. Keeping the old documents of a
+and the document of an earlier crawl is deleted like that of a removed file. If the export of a file always
+fails in a way that fails the crawl, leave the file out with `exclude_pattern`; its document of an earlier
+crawl is then deleted too. Keeping the old documents of a
 failed crawl needs Fess 15.11 or later. A document with an expiry date, which a non-incremental crawl sets
 by default, still expires while the failure lasts if it is not read again.
 
