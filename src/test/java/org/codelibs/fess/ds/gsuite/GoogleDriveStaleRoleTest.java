@@ -96,6 +96,9 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
     private int reads;
 
+    /** Why the failing content read failed. */
+    private Exception readFailure;
+
     private GoogleDriveDataStore dataStore;
 
     /** Stops the crawl when a document is stored, once the listing has finished. */
@@ -383,7 +386,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             @Override
             protected String getFileContents(final GSuiteClient client, final File file, final boolean ignoreError) {
                 if (++reads == failingRead) {
-                    throw new CrawlingAccessException("Failed to export " + file.getId());
+                    throw new CrawlingAccessException("Failed to export " + file.getId(), readFailure);
                 }
                 return "hello world";
             }
@@ -829,6 +832,37 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
     private static String removal(final String id) {
         return "{\"fileId\":\"" + id + "\",\"removed\":true}";
+    }
+
+    /** A successful run would delete the earlier document of a file which was not stored again. */
+    @Test
+    public void test_contentWhichCannotBeReadForNowFailsTheRun() {
+        registerHelpers();
+        failingRead = 1;
+        readFailure = new IOException("Connection reset");
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newSharedFile("f1"));
+
+            crawlAndExpectFailure(client, false, null);
+
+            assertEquals(List.of(URL), failureUrls);
+            assertEquals(0, deleteQueries.size());
+        }
+    }
+
+    /** The next run has to read the file again. */
+    @Test
+    public void test_contentWhichCannotBeReadForNowHoldsTheTokens() {
+        registerHelpers();
+        failingRead = 1;
+        readFailure = new IOException("Connection reset");
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newSharedFile("f1"));
+
+            crawlAndExpectFailure(client, true, null);
+
+            assertTokensHeld();
+        }
     }
 
     /** A full walk lists the trash too: there is nothing to read again for such an entry. */

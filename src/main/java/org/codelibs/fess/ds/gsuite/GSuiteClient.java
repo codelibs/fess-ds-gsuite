@@ -41,6 +41,7 @@ import java.util.stream.Collectors;
 
 import org.apache.commons.io.output.DeferredFileOutputStream;
 import org.apache.commons.lang3.SystemUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codelibs.core.exception.InterruptedRuntimeException;
@@ -1491,6 +1492,32 @@ public class GSuiteClient implements AutoCloseable {
         }
         for (final String reason : RETRYABLE_403_REASONS) {
             if (content.contains("\"" + reason + "\"")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns whether a failed request may succeed later: a status which is retried, {@code 401},
+     * {@code 408}, any {@code 5xx}, a used up quota, or a failure of the network. Any other answer, such
+     * as a {@code 404}, a refusing {@code 403} or an export over the size limit, is not such a failure.
+     *
+     * @param t The failure.
+     * @return true if the request may succeed later.
+     */
+    protected static boolean isTransientFailure(final Throwable t) {
+        for (final Throwable cause : ExceptionUtils.getThrowableList(t)) {
+            if (cause instanceof final HttpResponseException e) {
+                final int status = e.getStatusCode();
+                if (status == 401 || status == 408 || status >= 500 || isRetryable(e)) {
+                    return true;
+                }
+                final String content = e.getContent();
+                return status == 403 && content != null
+                        && (content.contains("\"dailyLimitExceeded\"") || content.contains("\"quotaExceeded\""));
+            }
+            if (cause instanceof IOException) {
                 return true;
             }
         }

@@ -19,6 +19,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
+import org.codelibs.fess.crawler.exception.CrawlingAccessException;
 import org.codelibs.fess.crawler.exception.MaxLengthExceededException;
 import org.codelibs.fess.entity.DataStoreParams;
 import org.junit.jupiter.api.Test;
@@ -137,6 +138,34 @@ public class GSuiteClientExportTest extends UnitDsTestCase {
             assertEquals("hello drive", client.extractFileText("fileId1", "text/plain"));
         }
         assertEquals(2, mockTransport.getRequestedUrls().size());
+    }
+
+    /** A failure which may not happen again keeps the earlier document, a refusal does not. */
+    @Test
+    public void test_isTransientFailure_ofAFailedExport() {
+        assertTrue(GSuiteClient.isTransientFailure(exportFailure(500, "backendError")));
+        assertTrue(GSuiteClient.isTransientFailure(exportFailure(429, "rateLimitExceeded")));
+        assertTrue(GSuiteClient.isTransientFailure(exportFailure(403, "userRateLimitExceeded")));
+        assertTrue(GSuiteClient.isTransientFailure(exportFailure(403, "quotaExceeded")));
+        assertFalse(GSuiteClient.isTransientFailure(exportFailure(403, "exportSizeLimitExceeded")));
+        assertFalse(GSuiteClient.isTransientFailure(exportFailure(403, "cannotExportFile")));
+        assertFalse(GSuiteClient.isTransientFailure(exportFailure(404, "notFound")));
+    }
+
+    /** Exports a file which Drive keeps answering with the given error. */
+    private static Exception exportFailure(final int status, final String reason) {
+        final MockDriveTransport mockTransport = new MockDriveTransport();
+        for (int i = 0; i < 3; i++) {
+            GSuiteClientApiTest.queueError(mockTransport, status,
+                    "{\"error\":{\"code\":" + status + ",\"errors\":[{\"reason\":\"" + reason + "\"}],\"message\":\"" + reason + "\"}}");
+        }
+        try (GSuiteClient client =
+                newExportClient(GSuiteClientApiTest.newFastRetryParams(), mockTransport, GSuiteClient.EXPORT_SIZE_LIMIT)) {
+            client.extractFileText("fileId1", "text/plain");
+        } catch (final CrawlingAccessException e) {
+            return e;
+        }
+        throw new AssertionError("the export succeeded");
     }
 
     /** D-19: the media download must carry supportsAllDrives, or a shared drive item cannot be read. */
