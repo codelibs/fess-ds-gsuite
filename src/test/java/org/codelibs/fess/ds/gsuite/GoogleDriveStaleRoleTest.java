@@ -15,6 +15,13 @@
  */
 package org.codelibs.fess.ds.gsuite;
 
+import org.codelibs.fess.crawler.extractor.ExtractorFactory;
+import org.codelibs.fess.crawler.extractor.ExtractorBuilder;
+import org.codelibs.fess.crawler.exception.ExtractException;
+import org.codelibs.fess.crawler.entity.ExtractData;
+import java.nio.charset.StandardCharsets;
+import java.io.InputStream;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -96,6 +103,12 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
     private int reads;
 
+    /** Reads the content through the extractor, not from the canned text. */
+    private boolean extracting;
+
+    /** Why the failing content read failed. */
+    private Exception readFailure;
+
     private GoogleDriveDataStore dataStore;
 
     /** Stops the crawl when a document is stored, once the listing has finished. */
@@ -154,6 +167,11 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             public String getIndexFieldConfigId() {
                 return "config_id";
             }
+
+            @Override
+            public boolean isCrawlerIgnoreContentException() {
+                return false;
+            }
         });
         ComponentUtil.register(new SystemHelper(), "systemHelper");
         ComponentUtil.register(new PermissionHelper() {
@@ -201,6 +219,11 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             return request -> {
                 // no authentication: the transport is a mock
             };
+        }
+
+        @Override
+        public InputStream getFileInputStream(final String id) {
+            return new ByteArrayInputStream("broken".getBytes(StandardCharsets.UTF_8));
         }
 
         @Override
@@ -382,8 +405,11 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             @Override
             protected String getFileContents(final GSuiteClient client, final File file, final boolean ignoreError) {
+                if (extracting) {
+                    return super.getFileContents(client, file, ignoreError);
+                }
                 if (++reads == failingRead) {
-                    throw new CrawlingAccessException("Failed to export " + file.getId());
+                    throw new CrawlingAccessException("Failed to export " + file.getId(), readFailure);
                 }
                 return "hello world";
             }
@@ -415,7 +441,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         configMap.put(GoogleDriveDataStore.CRAWL_TARGET, crawlTarget);
         configMap.put(GoogleDriveDataStore.MAX_SIZE, Long.valueOf(10000000L));
         configMap.put(GoogleDriveDataStore.IGNORE_FOLDER, Boolean.TRUE);
-        configMap.put(GoogleDriveDataStore.IGNORE_ERROR, Boolean.TRUE);
+        configMap.put(GoogleDriveDataStore.IGNORE_ERROR, Boolean.valueOf(!extracting));
         configMap.put(GoogleDriveDataStore.SUPPORTED_MIMETYPES, new String[] { ".*" });
         configMap.put(GoogleDriveDataStore.PERMISSION_RESOLVERS, new ConcurrentHashMap<GSuiteClient, DrivePermissionResolver>());
         final IndexUpdateCallback callback = new IndexUpdateCallback() {
@@ -829,6 +855,63 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
     private static String removal(final String id) {
         return "{\"fileId\":\"" + id + "\",\"removed\":true}";
+    }
+
+    /** A successful run would delete the earlier document of a file which was not stored again. */
+    @Test
+    public void test_contentWhichCannotBeReadForNowFailsTheRun() {
+        registerHelpers();
+        failingRead = 1;
+        readFailure = new IOException("Connection reset");
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newSharedFile("f1"));
+
+            crawlAndExpectFailure(client, false, null);
+
+            assertEquals(List.of(URL), failureUrls);
+            assertEquals(0, deleteQueries.size());
+        }
+    }
+
+    /** The next run has to read the file again. */
+    @Test
+    public void test_contentWhichCannotBeReadForNowHoldsTheTokens() {
+        registerHelpers();
+        failingRead = 1;
+        readFailure = new IOException("Connection reset");
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newSharedFile("f1"));
+
+            crawlAndExpectFailure(client, true, null);
+
+            assertTokensHeld();
+        }
+    }
+
+    /** A broken file stays broken, so it must not fail every run. */
+    @Test
+    public void test_fileWhoseTextCannotBeExtractedDoesNotFailTheRun() {
+        registerHelpers();
+        extracting = true;
+        ComponentUtil.register(new ExtractorFactory() {
+            @Override
+            public ExtractorBuilder builder(final InputStream in, final Map<String, String> params) {
+                return new ExtractorBuilder(null, in, params) {
+                    @Override
+                    public ExtractData extract() {
+                        throw new ExtractException("Failed to extract data.", new IOException("broken file"));
+                    }
+                };
+            }
+        }, "extractorFactory");
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.add(newSharedFile("f1"));
+
+            crawl(client, false, null);
+
+            assertEquals(List.of(URL), failureUrls);
+            assertEquals(0, stored.size());
+        }
     }
 
     /** A full walk lists the trash too: there is nothing to read again for such an entry. */

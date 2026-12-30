@@ -1789,7 +1789,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
     }
 
     /**
-     * Fails this run and keeps its start page tokens, because permissions could not be read.
+     * Fails this run and keeps its start page tokens, because permissions or the content of a file could not be read.
      *
      * @param configMap The configuration map.
      */
@@ -2179,7 +2179,16 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             }
 
             // Extract file content
-            final String content = getFileContents(client, file, ignoreError);
+            final String content;
+            try {
+                content = getFileContents(client, file, ignoreError);
+            } catch (final CrawlingAccessException e) {
+                // the document of an earlier run must not be deleted because the content cannot be read for now
+                if (GSuiteClient.isTransientFailure(e)) {
+                    markIncomplete(configMap);
+                }
+                throw e;
+            }
             final long size;
             if (declaredSize != null) {
                 size = declaredSize.longValue();
