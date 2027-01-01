@@ -174,7 +174,7 @@ until the next full walk.
 | `include_pattern` | (none) | Regex of URLs to index |
 | `exclude_pattern` | (none) | Regex of URLs to skip |
 
-For files other than Google native formats, a download or extraction failure is recorded as a failure URL only if both `ignore_error` and `crawler.ignore.content.exception` in Fess's `fess_config.properties` (default `true`) are `false`; otherwise the file is indexed with empty content and a warning is logged.
+For files other than Google native formats, a download or extraction failure is recorded as a failure URL only if both `ignore_error` and `crawler.ignore.content.exception` in Fess's `fess_config.properties` (default `true`) are `false`; otherwise the file is indexed with empty content and a warning is logged. A download which fails in a way that may not happen again is not indexed and fails the crawl instead, see [Listings and permissions which cannot be read](#listings-and-permissions-which-cannot-be-read).
 
 #### Incremental crawling
 
@@ -240,9 +240,10 @@ once with `incremental=false`. When you set `incremental` back to `true`, delete
 Fess deletes the documents which a successful crawl did not see. A crawl which could not read a file
 listing or the permissions of a file therefore records the failure in the failure URL list, processes
 everything else and then ends in failure, also with `ignore_error=true`. The same applies when the export
-of a Google native file fails in a way that may not happen again (HTTP 401, 408, 429 or 5xx, a quota, or a
-network failure). An export which Drive refuses, or over its size limit, is recorded as a failure URL only.
-If the export of a file always fails in a way that fails the crawl, leave the file out with
+of a Google native file, or the download of any other file, fails in a way that may not happen again (HTTP
+401, 408, 429 or 5xx, a quota, or a network failure), so that the indexed content is not replaced with
+empty content. An export which Drive refuses, or over its size limit, is recorded as a failure URL only.
+If a file always fails in a way that fails the crawl, leave it out with
 `exclude_pattern`. In both cases the file is not stored, so at the end of a crawl with `incremental=false`
 the document of an earlier crawl is removed like that of a deleted file if it has no expiry date or
 `keep_expires_docs=false`; with `incremental=true` it stays until such a run. Keeping the old documents of a

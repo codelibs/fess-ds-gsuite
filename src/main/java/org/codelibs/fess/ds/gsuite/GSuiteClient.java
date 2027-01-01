@@ -1520,8 +1520,8 @@ public class GSuiteClient implements AutoCloseable {
                     return true;
                 }
                 final String content = e.getContent();
-                return status == 403 && content != null
-                        && (content.contains("\"dailyLimitExceeded\"") || content.contains("\"quotaExceeded\""));
+                return status == 403 && content != null && (content.contains("\"dailyLimitExceeded\"")
+                        || content.contains("\"quotaExceeded\"") || content.contains("\"downloadQuotaExceeded\""));
             }
             if (cause instanceof IOException) {
                 return true;

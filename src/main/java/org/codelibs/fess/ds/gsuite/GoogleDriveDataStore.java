@@ -2426,6 +2426,11 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * such as a Form or a Site, yields an empty string and is indexed with its metadata only.
      * Anything else is downloaded and handed to the Tika extractor.
      * </p>
+     * <p>
+     * A failed download or extraction of such a file yields an empty string when errors are ignored,
+     * except for a download which may succeed later: it is thrown, as an empty string would replace
+     * the indexed content.
+     * </p>
      * @param client The GSuiteClient.
      * @param file The file.
      * @param ignoreError Whether to ignore errors.
@@ -2456,7 +2461,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             return client.extractFileText(id, exportMimeType);
         }
 
+        boolean downloaded = false;
         try (final InputStream in = client.getFileInputStream(id)) {
+            downloaded = true;
             return ComponentUtil.getExtractorFactory()
                     .builder(in, null)
                     .mimeType(mimeType)
@@ -2464,7 +2471,8 @@ public class GoogleDriveDataStore extends AbstractDataStore {
                     .extract()
                     .getContent();
         } catch (final Exception e) {
-            if (!ignoreError && !ComponentUtil.getFessConfig().isCrawlerIgnoreContentException()) {
+            if (!downloaded && GSuiteClient.isTransientFailure(e)
+                    || !ignoreError && !ComponentUtil.getFessConfig().isCrawlerIgnoreContentException()) {
                 throw new DataStoreCrawlingException(file.getWebContentLink(), "Failed to get contents: " + file.getName(), e);
             }
             if (logger.isDebugEnabled()) {
