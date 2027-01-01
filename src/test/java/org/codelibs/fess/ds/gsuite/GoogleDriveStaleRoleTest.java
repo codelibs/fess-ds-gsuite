@@ -943,6 +943,25 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         }
     }
 
+    /** Drive refuses with a {@code 403} when a file was downloaded too often, until its quota is renewed. */
+    @Test
+    public void test_downloadOverItsQuotaIsNotStoredAsEmptyContent() {
+        registerHelpers();
+        extracting = true;
+        ignoreError = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.downloading = true;
+            client.add(newSharedFile("f1"));
+            client.queueError(403, "downloadQuotaExceeded");
+
+            crawlAndExpectFailure(client, true, null);
+
+            assertEquals(0, stored.size());
+            assertEquals(List.of(URL), failureUrls);
+            assertTokensHeld();
+        }
+    }
+
     /** A refused download stays refused: the file is indexed without its content, as before. */
     @Test
     public void test_refusedDownloadIsStoredWithoutContent() {
