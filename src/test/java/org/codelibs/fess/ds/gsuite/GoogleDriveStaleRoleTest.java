@@ -106,6 +106,9 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
     /** Reads the content through the extractor, not from the canned text. */
     private boolean extracting;
 
+    /** Sets {@code ignore_error} for a crawl which reads the content through the extractor. */
+    private boolean ignoreError;
+
     /** Why the failing content read failed. */
     private Exception readFailure;
 
@@ -204,6 +207,9 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
         private CountDownLatch listed;
 
+        /** Downloads the content through the transport, not from the canned bytes. */
+        private boolean downloading;
+
         FeedClient(final MockDriveTransport transport) {
             super(GSuiteClientApiTest.newFastRetryParams(), transport);
             this.transport = transport;
@@ -223,7 +229,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
         @Override
         public InputStream getFileInputStream(final String id) {
-            return new ByteArrayInputStream("broken".getBytes(StandardCharsets.UTF_8));
+            return downloading ? super.getFileInputStream(id) : new ByteArrayInputStream("broken".getBytes(StandardCharsets.UTF_8));
         }
 
         @Override
@@ -441,7 +447,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         configMap.put(GoogleDriveDataStore.CRAWL_TARGET, crawlTarget);
         configMap.put(GoogleDriveDataStore.MAX_SIZE, Long.valueOf(10000000L));
         configMap.put(GoogleDriveDataStore.IGNORE_FOLDER, Boolean.TRUE);
-        configMap.put(GoogleDriveDataStore.IGNORE_ERROR, Boolean.valueOf(!extracting));
+        configMap.put(GoogleDriveDataStore.IGNORE_ERROR, Boolean.valueOf(!extracting || ignoreError));
         configMap.put(GoogleDriveDataStore.SUPPORTED_MIMETYPES, new String[] { ".*" });
         configMap.put(GoogleDriveDataStore.PERMISSION_RESOLVERS, new ConcurrentHashMap<GSuiteClient, DrivePermissionResolver>());
         final IndexUpdateCallback callback = new IndexUpdateCallback() {
@@ -911,6 +917,48 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             assertEquals(List.of(URL), failureUrls);
             assertEquals(0, stored.size());
+        }
+    }
+
+    /** Empty content would replace the indexed one, so {@code ignore_error} does not cover this download. */
+    @Test
+    public void test_downloadWhichFailsForNowIsNotStoredAsEmptyContent() {
+        registerHelpers();
+        extracting = true;
+        ignoreError = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.downloading = true;
+            client.add(newSharedFile("f1"));
+            // the request and its two retries
+            client.queueError(500, "backendError");
+            client.queueError(500, "backendError");
+            client.queueError(500, "backendError");
+
+            crawlAndExpectFailure(client, true, null);
+
+            assertEquals(0, stored.size());
+            assertEquals(List.of(URL), failureUrls);
+            assertEquals(0, deleteQueries.size());
+            assertTokensHeld();
+        }
+    }
+
+    /** A refused download stays refused: the file is indexed without its content, as before. */
+    @Test
+    public void test_refusedDownloadIsStoredWithoutContent() {
+        registerHelpers();
+        extracting = true;
+        ignoreError = true;
+        try (FeedClient client = new FeedClient(new MockDriveTransport())) {
+            client.downloading = true;
+            client.add(newSharedFile("f1"));
+            client.queueError(403, "cannotDownloadFile");
+
+            crawl(client, true, null);
+
+            assertEquals(1, stored.size());
+            assertTrue(failureUrls.isEmpty());
+            assertTokensSaved();
         }
     }
 
