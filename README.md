@@ -252,14 +252,16 @@ by default, still expires while the failure lasts if it is not read again.
 
 An incremental run takes no new start page token for a shared drive or a user that it did not list
 completely, while the others move on to their new tokens. The next run lists that one in full again. When
-this happens in a full walk which was due, its old token is kept under a `removals:` key in
-`start_page_tokens`, and the removals since then are applied in the run which lists it. If the listing stood in for a
+this happens in a full walk which was due, its change feed is still read for removals, and a token for the next
+read is kept under a `removals:` key in `start_page_tokens`: the end of what was read, or the old token if the
+feed could not be read (or reported the trashing of a file the run had already listed). If the listing stood in for a
 change feed that failed, the next run reads that feed again from the old token instead.
 
 A change feed that cannot be read also keeps its old token when the listing works, so that the removals are
-read again. If Drive rejects the feed for good (a `400`, `404` or `410`, or a `403` that is not a rate limit or
-quota error), a new token is taken instead and those removals are lost; run the configuration once with
-`incremental=false` to drop their documents.
+read again; while it keeps failing, that shared drive or user is listed in full on every run. If Drive rejects
+the feed for good (a `400`, `404` or `410`, or a `403` that is not a rate limit or quota error), a new token is
+taken instead and those removals are lost; run the configuration once with `incremental=false` to drop their
+documents.
 
 An old token is read again later. If a file has moved to another drive or user in the meantime, this can remove
 its document until the next full walk or the next change to the file, and again on later runs for as long as the

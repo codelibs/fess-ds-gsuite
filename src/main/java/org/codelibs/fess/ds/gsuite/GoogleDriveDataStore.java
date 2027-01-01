@@ -1420,8 +1420,9 @@ public class GoogleDriveDataStore extends AbstractDataStore {
      * read first. Like other removals, they are applied once every scope is read. The rest of the
      * feed is left to the listing.
      * <p>
-     * A scope which was not listed stays without a token, so that only it is listed again, and the
-     * old token is kept apart for its removals.
+     * A scope which was not listed stays without a token, so that only it is listed again, and a
+     * token is kept apart for its removals: the end of what was read here, so that no removal is
+     * applied twice, or the old token when the feed could not be read or a trashing was skipped.
      * </p>
      *
      * @param configMap The configuration map.
@@ -1438,16 +1439,23 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             final Runnable fullCrawl) {
         final Set<?> crawledFileIds = (Set<?>) configMap.get(CRAWLED_FILE_IDS);
         final AtomicReference<Exception> feedFailure = new AtomicReference<>();
+        final AtomicReference<String> readToken = new AtomicReference<>();
+        final AtomicBoolean skipped = new AtomicBoolean();
         // inside the listing, so that the new token is taken first and no removal falls between the two
         crawlFullyAndAnchor(configMap, client, state, scopeKey, driveId, () -> {
             try {
-                client.getChanges(removalToken, driveId, change -> {
-                    // removed changes all pass, as they wait for every scope; a trashed file listed in this run is skipped
-                    if (isDeletion(change) && (Boolean.TRUE.equals(change.getRemoved()) || change.getFileId() == null
-                            || !crawledFileIds.contains(change.getFileId()))) {
-                        changeConsumer.accept(change);
+                readToken.set(client.getChanges(removalToken, driveId, change -> {
+                    if (!isDeletion(change)) {
+                        return;
                     }
-                });
+                    // removed changes all pass, as they wait for every scope; a trashed file listed in this run is skipped
+                    if (Boolean.TRUE.equals(change.getRemoved()) || change.getFileId() == null
+                            || !crawledFileIds.contains(change.getFileId())) {
+                        changeConsumer.accept(change);
+                    } else {
+                        skipped.set(true);
+                    }
+                }));
             } catch (final Exception e) {
                 logger.warn("Failed to read the removals of {}.", scopeKey, e);
                 feedFailure.set(e);
@@ -1455,7 +1463,7 @@ public class GoogleDriveDataStore extends AbstractDataStore {
             fullCrawl.run();
         });
         if (state.getToken(scopeKey) == null) {
-            state.putRemovalToken(scopeKey, removalToken);
+            state.putRemovalToken(scopeKey, StringUtil.isNotBlank(readToken.get()) && !skipped.get() ? readToken.get() : removalToken);
             return;
         }
         state.removeRemovalToken(scopeKey);

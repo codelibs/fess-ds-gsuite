@@ -1543,8 +1543,9 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
         }
     }
 
+    /** The removals read are applied in the run, so a later run must not apply them again. */
     @Test
-    public void test_dueFullWalkWithAFailedListingKeepsTheOldToken() {
+    public void test_dueFullWalkWithAFailedListingKeepsTheEndOfTheReadRemovals() {
         registerHelpers();
         fullWalkDue = true;
         try (ListingClient client = new ListingClient(new MockDriveTransport())) {
@@ -1556,7 +1557,45 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
 
             assertEquals(1, deleteQueries.size());
             assertNull("listed again by the next run", crawlState.getToken("user:legacy"));
+            assertEquals("T-NEXT", crawlState.getRemovalToken("user:legacy"));
+        }
+    }
+
+    /** A new token would skip the removals that could not be read. */
+    @Test
+    public void test_dueFullWalkWithNeitherFeedNorListingKeepsTheOldToken() {
+        registerHelpers();
+        fullWalkDue = true;
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueToken();
+            client.queueServerError();
+            client.queueServerError();
+
+            crawlAndExpectFailure(client, true, null);
+
+            assertNull(crawlState.getToken("user:legacy"));
             assertEquals("T1", crawlState.getRemovalToken("user:legacy"));
+        }
+    }
+
+    /** The trashing of a file another user listed is skipped, so the next run has to read it again. */
+    @Test
+    public void test_dueFullWalkWithASkippedTrashingKeepsTheOldToken() {
+        registerHelpers();
+        fullWalkDue = true;
+        crawlTarget = GoogleDriveDataStore.TARGET_USERS;
+        startPageTokens = "{\"user:b@example.com\":\"T1\"}";
+        try (ListingClient client = new ListingClient(new MockDriveTransport())) {
+            client.queueToken();
+            client.queueFiles("f1", "");
+            client.queueToken();
+            client.queueChanges(change("f1", "\"trashed\":true"));
+            client.queueServerError();
+
+            crawlAndExpectFailure(client, true, null);
+
+            assertTrue(deleteQueries.isEmpty());
+            assertEquals("T1", crawlState.getRemovalToken("user:b@example.com"));
         }
     }
 
@@ -1598,7 +1637,7 @@ public class GoogleDriveStaleRoleTest extends UnitDsTestCase {
             assertEquals(1, stored.size());
             final List<String> urls = client.transport.getRequestedUrls();
             assertEquals(5, urls.size());
-            assertTrue(urls.get(2).contains("pageToken=T1"));
+            assertTrue(urls.get(2).contains("pageToken=T-NEXT"));
             assertTrue("the other drive resumes its feed", urls.get(4).contains("/changes?"));
             assertEquals("T-NEW", crawlState.getToken("drive:D1"));
             assertNull(crawlState.getRemovalToken("drive:D1"));
