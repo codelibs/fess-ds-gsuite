@@ -132,7 +132,9 @@ With `users` or `both`, Drive gives the permissions of a My Drive file only to a
 so the roles are taken from the copy of such a user. A file that no crawled user can share gets its
 owners and the crawled users who listed it; readers through a group, a domain or anyone with the link
 are not known for it. In an incremental crawl, only the users whose change feeds report the file count,
-until the next full walk.
+and the users listed in full again (a new user, or one whose change feed or earlier listing failed). When
+only some of its readers report the file in this way, the others do not find it until a later change that
+their feeds report, or the next full walk.
 
 #### Performance
 
